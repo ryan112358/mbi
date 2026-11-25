@@ -2,17 +2,19 @@
 
 Provides the ``Semiring`` dataclass with built-in ``STANDARD``,
 ``LOG_SUM_EXP``, and ``MAX_PLUS`` instances, along with ``dot_general``,
-``einsum``, and sequential ``scan_einsum`` contractions.
+``einsum``, ``direct_einsum``, ``scan_einsum``, and ``plan_sequential_axes``.
 """
 
 from collections.abc import Callable, Sequence
 import dataclasses
 import functools
+import math
 from typing import Any
 
 import jax
 from jax._src.core import Literal
 import jax.numpy as jnp
+import numpy as np
 
 
 @dataclasses.dataclass(frozen=True)
@@ -241,14 +243,18 @@ def _get_subarrays(
   return tuple(ans)
 
 
-def _infer_shapes(
-    input_axes_names: list[str], arrays: Sequence[jax.Array]
-) -> dict[str, int]:
-  """Infer axis sizes from input axis labels and array shapes."""
-  ans = {}
-  for axis_names, arr in zip(input_axes_names, arrays):
-    ans.update(zip(axis_names, arr.shape))
-  return ans
+def _parse_formula(
+    formula: str, shapes: Sequence[tuple[int, ...]]
+) -> tuple[list[str], str, dict[str, int]]:
+  """Parses an explicit 'in1,in2->out' formula and infers axis sizes."""
+  in_str, out_str = formula.replace(" ", "").split("->")
+  in_terms = in_str.split(",")
+  sizes = {
+      ch: dim
+      for term, sh in zip(in_terms, shapes, strict=True)
+      for ch, dim in zip(term, sh, strict=True)
+  }
+  return in_terms, out_str, sizes
 
 
 def scan_einsum(
@@ -283,9 +289,9 @@ def scan_einsum(
   if ax not in formula:
     raise ValueError(f"Sequential axis '{ax}' not found.")
 
-  input_str, output_axes = formula.split("->")
-  input_axes = input_str.split(",")
-  shapes = _infer_shapes(input_axes, arrs)
+  input_axes, output_axes, shapes = _parse_formula(
+      formula, [a.shape for a in arrs]
+  )
   ax_dims = [_axis_name_to_dim(names, ax) for names in input_axes]
 
   loop = jnp.arange(shapes[ax])
@@ -312,3 +318,98 @@ def scan_einsum(
   return jax.lax.scan(
       lambda carry, i: (semiring.add(carry, small_einsum(i)), ()), init, loop
   )[0]
+
+
+def direct_einsum(
+    subscripts: str,
+    *operands: jax.typing.ArrayLike,
+    semiring: Semiring = STANDARD,
+) -> jax.Array:
+  """Computes an einsum by materializing the joint tensor and reducing once.
+
+  Args:
+    subscripts: Explicit einsum formula of the form ``"in1,in2->out"``.
+    *operands: Arrays to contract.
+    semiring: Semiring specifying the combine and reduce operations.
+
+  Returns:
+    Result of the contraction.
+  """
+  arrs = [jnp.asarray(x) for x in operands]
+  in_terms, out_str, sizes = _parse_formula(subscripts, [a.shape for a in arrs])
+
+  # Place output axes first so trailing eliminated axes reduce without a transpose.
+  all_axes = list(out_str) + [ch for ch in sorted(sizes) if ch not in out_str]
+  pos = {ch: i for i, ch in enumerate(all_axes)}
+
+  def _expand(term: str, arr: jax.Array) -> jax.Array:
+    if not term:
+      return jnp.reshape(arr, (1,) * len(all_axes))
+    order = sorted(range(len(term)), key=lambda i: pos[term[i]])
+    aligned = jnp.transpose(arr, order)
+    bcast = tuple(sizes[ch] if ch in term else 1 for ch in all_axes)
+    return jnp.reshape(aligned, bcast)
+
+  combined = functools.reduce(
+      semiring.combine, (_expand(t, a) for t, a in zip(in_terms, arrs))
+  )
+  elim = tuple(range(len(out_str), len(all_axes)))
+  return semiring.reduce(combined, elim) if elim else combined
+
+
+def plan_sequential_axes(
+    formula: str,
+    shapes: Sequence[tuple[int, ...]],
+    max_intermediate_elements: int,
+    *,
+    optimize: str | bool = "auto",
+) -> str:
+  """Plans sequential axes to keep the largest einsum intermediate within budget.
+
+  Greedily peels the smallest axis belonging to the largest tensor in the
+  ``jnp.einsum_path`` contraction tree until the peak intermediate has at most
+  ``max_intermediate_elements`` entries.
+
+  Args:
+    formula: Explicit einsum formula of the form ``"in1,in2->out"``.
+    shapes: Shape tuple for each input operand in ``formula``.
+    max_intermediate_elements: Maximum allowed elements in any intermediate.
+    optimize: Contraction order strategy passed to ``jnp.einsum_path``.
+
+  Returns:
+    String of axis labels to execute sequentially in ``scan_einsum``.
+  """
+  in_terms, out_str, sizes = _parse_formula(formula, shapes)
+  peeled: list[str] = []
+
+  def _size(term: str) -> int:
+    return math.prod(sizes[c] for c in term)
+
+  while True:
+    non_empty = [t for t in in_terms if t]
+    all_terms = non_empty + [out_str]
+    if len(non_empty) >= 2:
+      clean_formula = ",".join(non_empty) + "->" + out_str
+      # Zero-stride views avoid allocating arrays while satisfying ArrayLike.
+      views = [
+          np.broadcast_to(np.float32(0), tuple(sizes[c] for c in t))
+          for t in non_empty
+      ]
+      _, info = jnp.einsum_path(clean_formula, *views, optimize=optimize)
+      all_terms += [
+          step.split("->")[1] for _, _, step, _, _ in info.contraction_list
+      ]
+
+    peak = max(all_terms, key=_size)
+    if _size(peak) <= max_intermediate_elements:
+      break
+    candidates = [c for c in set(peak) if sizes[c] > 1]
+    if not candidates:
+      break
+    # Peel the smallest axis so the scan loop stays short and inner ops stay wide.
+    ax = min(candidates, key=lambda c: (sizes[c], c))
+    peeled.append(ax)
+    in_terms = [t.replace(ax, "") for t in in_terms]
+    out_str = out_str.replace(ax, "")
+
+  return "".join(peeled)
