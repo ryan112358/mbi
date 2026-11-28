@@ -60,8 +60,8 @@ _ENGINES = [
     ("einsum_auto", einsum),
     ("einsum_greedy", functools.partial(einsum, optimize="greedy")),
     ("einsum_optimal", functools.partial(einsum, optimize="optimal")),
+    ("einsum_budget", functools.partial(einsum, max_intermediate_gb=64e-9)),
     ("scan_none", functools.partial(scan_einsum, sequential="")),
-    ("scan_planned_einsum", _scan_planned),
     (
         "scan_planned_direct",
         functools.partial(_scan_planned, inner=direct_einsum),

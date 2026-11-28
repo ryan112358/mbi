@@ -175,6 +175,7 @@ def einsum(
     semiring: Semiring = STANDARD,
     optimize: str | bool | list[tuple[int, ...]] = "auto",
     precision: jax.lax.PrecisionLike = None,
+    max_intermediate_gb: float | None = None,
 ) -> jax.Array:
   """Computes a generalized einsum over the given semiring.
 
@@ -184,10 +185,32 @@ def einsum(
     semiring: Semiring specifying the combine and reduce operations.
     optimize: Contraction order strategy passed to ``jnp.einsum``.
     precision: Optional precision forwarded on the ``STANDARD`` fast path.
+    max_intermediate_gb: Optional GB budget for intermediates; when set,
+      automatically scans over axes via ``plan_sequential_axes`` as needed.
 
   Returns:
     Result of the einsum contraction.
   """
+  if max_intermediate_gb is not None:
+    itemsize = jnp.result_type(*operands).itemsize
+    max_elements = max(1, int(max_intermediate_gb * 1e9) // itemsize)
+    plan_opt = optimize if isinstance(optimize, (str, bool)) else "auto"
+    shapes = [jnp.shape(x) for x in operands]
+    sequential = plan_sequential_axes(
+        subscripts, shapes, max_elements, optimize=plan_opt
+    )
+    if sequential:
+      inner = functools.partial(
+          einsum, semiring=semiring, optimize=optimize, precision=precision
+      )
+      return scan_einsum(
+          subscripts,
+          *operands,
+          sequential=sequential,
+          semiring=semiring,
+          einsum_fn=inner,
+      )
+
   if semiring == STANDARD:
     return jnp.einsum(
         subscripts, *operands, optimize=optimize, precision=precision

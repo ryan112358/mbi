@@ -56,6 +56,27 @@ def _bulk_variable_elimination_oracle(
   )
 
 
+_einsum_fused_scanned = functools.partial(
+    einsum_fused, max_intermediate_gb=64e-9
+)
+_einsum_sharded_fused = functools.partial(
+    einsum_sharded, contraction=_einsum_fused_scanned
+)
+
+# Contraction functions for the IMPLICIT schedule.
+_SEMIRING_CONTRACTIONS = [
+    einsum_materialized,
+    einsum_fused,
+    _einsum_fused_scanned,
+    einsum_sharded,
+    _einsum_sharded_fused,
+]
+_CONTRACTIONS = _SEMIRING_CONTRACTIONS + [einsum_semistable]
+
+_IMPLICIT_SEMIRING_ORACLES = [
+    functools.partial(message_passing_implicit, contraction=c)
+    for c in _SEMIRING_CONTRACTIONS
+]
 _implicit_materialized = functools.partial(
     message_passing_implicit, contraction=einsum_materialized
 )
@@ -85,7 +106,6 @@ _ORACLES = [
     _implicit_fused,
     _implicit_sharded,
     message_passing_hugin,
-    message_passing_shafer_shenoy,
     ext_shafer_shenoy,
     _implicit_constraints_materialized,
     _implicit_constraints_fused,
@@ -96,11 +116,9 @@ _ORACLES = [
 
 _STABLE_ORACLES = [
     marginal_oracles.brute_force_marginals,
-    marginal_oracles.message_passing_shafer_shenoy,
     message_passing_shafer_shenoy,
     ext_shafer_shenoy,
-    _implicit_fused,
-    _implicit_sharded,
+    *_IMPLICIT_SEMIRING_ORACLES,
 ]
 
 _DOMAIN = Domain(["a", "b", "c", "d"], [2, 3, 4, 5])
@@ -121,14 +139,6 @@ _ALL_CLIQUES = list(
         itertools.combinations(_DOMAIN.attributes, r) for r in range(5)
     )
 )
-
-# Contraction functions for the IMPLICIT schedule.
-_CONTRACTIONS = [
-    einsum_semistable,
-    einsum_materialized,
-    einsum_fused,
-    einsum_sharded,
-]
 
 # All three schedules for exhaustive schedule testing.
 _SCHEDULES = [
@@ -273,7 +283,8 @@ class TestMarginalOracles(unittest.TestCase):
 
   @parameterized.expand(
       itertools.product(
-          _SCHEDULES + [_implicit_fused, _implicit_sharded],
+          [message_passing_hugin, message_passing_shafer_shenoy]
+          + _IMPLICIT_SEMIRING_ORACLES,
           _CLIQUE_SETS,
       )
   )
@@ -301,19 +312,17 @@ class TestMarginalOracles(unittest.TestCase):
 
   @parameterized.expand(
       itertools.product(
-          _SCHEDULES
-          + [
-              _implicit_fused,
-              _implicit_sharded,
+          [
+              message_passing_hugin,
+              message_passing_shafer_shenoy,
               marginal_oracles.message_passing_fast,
-          ],
+          ]
+          + _IMPLICIT_SEMIRING_ORACLES,
           _CLIQUE_SETS,
       )
   )
   def test_unnormalized_log_beliefs_matches_brute_force(self, oracle, cliques):
     """total=None returns unnormalized log-beliefs whose log-Z gradient is p."""
-    import jax
-
     theta = CliqueVector.random(_DOMAIN, cliques)
     b1 = oracle(theta, None)
     b2 = marginal_oracles.brute_force_marginals(theta, None)
