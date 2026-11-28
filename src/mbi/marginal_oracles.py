@@ -182,26 +182,31 @@ def einsum_fused(
     log_factors: list[Factor],
     dom: Domain,
     semiring: einsum.Semiring = einsum.LOG_SUM_EXP,
+    *,
+    max_intermediate_gb: float | None = 1.0,
 ) -> Factor:
   """Compute the log-space sum-product using ``einsum.einsum``.
 
   Delegates to ``einsum.einsum`` over the given semiring, allowing the
-  XLA compiler to fuse the combine and reduce steps. This avoids both the
-  exp/log round-trip of ``einsum_semistable`` and the super-factor
-  materialization of ``einsum_materialized``.
-
-  On GPU, XLA often fuses the operations resulting in both good
-  stability and good performance.
+  XLA compiler to fuse the combine and reduce steps. When an intermediate
+  would exceed ``max_intermediate_gb``, axes are scanned sequentially to
+  bound peak memory.
 
   Args:
       log_factors: Factors in log space.
       dom: Target domain for the output.
       semiring: Log-space semiring (default: ``einsum.LOG_SUM_EXP``).
+      max_intermediate_gb: Maximum GB per intermediate tensor, or ``None`` to
+        disable sequential scanning (default: 1.0).
 
   Returns:
       A Factor over *dom* in log space.
   """
-  einsum_fn = functools.partial(einsum.einsum, semiring=semiring)
+  einsum_fn = functools.partial(
+      einsum.einsum,
+      semiring=semiring,
+      max_intermediate_gb=max_intermediate_gb,
+  )
   return sum_product(log_factors, dom, einsum_fn=einsum_fn)
 
 
