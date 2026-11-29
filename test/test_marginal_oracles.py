@@ -11,10 +11,11 @@ import jax.numpy as jnp
 import numpy as np
 from parameterized import parameterized
 
-from mbi import einsum, marginal_oracles
+from mbi import marginal_oracles
 from mbi.clique_vector import CliqueVector
 from mbi.constraint import Constraint
 from mbi.domain import Domain
+from mbi.einsum import Semiring
 from mbi.extensions.message_passing import implicit as ext_implicit
 from mbi.extensions.message_passing import shafer_shenoy as ext_shafer_shenoy
 from mbi.factor import Factor
@@ -59,15 +60,15 @@ def _bulk_variable_elimination_oracle(
 _einsum_fused_scanned = functools.partial(
     einsum_fused, max_intermediate_gb=64e-9
 )
-_einsum_fused_balanced = functools.partial(einsum_fused, balanced=True)
-_einsum_fused_balanced_scanned = functools.partial(
-    einsum_fused, balanced=True, max_intermediate_gb=64e-9
+_einsum_fused_exp_matmul = functools.partial(einsum_fused, exp_matmul=True)
+_einsum_fused_exp_matmul_scanned = functools.partial(
+    einsum_fused, exp_matmul=True, max_intermediate_gb=64e-9
 )
 _einsum_sharded_fused = functools.partial(
     einsum_sharded, contraction=_einsum_fused_scanned
 )
-_einsum_sharded_balanced = functools.partial(
-    einsum_sharded, contraction=_einsum_fused_balanced_scanned
+_einsum_sharded_exp_matmul = functools.partial(
+    einsum_sharded, contraction=_einsum_fused_exp_matmul_scanned
 )
 
 # Contraction functions for the IMPLICIT schedule.
@@ -78,22 +79,22 @@ _SEMIRING_CONTRACTIONS = [
     einsum_sharded,
     _einsum_sharded_fused,
 ]
-_BALANCED_CONTRACTIONS = [
-    _einsum_fused_balanced,
-    _einsum_fused_balanced_scanned,
-    _einsum_sharded_balanced,
+_EXP_MATMUL_CONTRACTIONS = [
+    _einsum_fused_exp_matmul,
+    _einsum_fused_exp_matmul_scanned,
+    _einsum_sharded_exp_matmul,
 ]
 _CONTRACTIONS = (
-    _SEMIRING_CONTRACTIONS + _BALANCED_CONTRACTIONS + [einsum_semistable]
+    _SEMIRING_CONTRACTIONS + _EXP_MATMUL_CONTRACTIONS + [einsum_semistable]
 )
 
 _IMPLICIT_SEMIRING_ORACLES = [
     functools.partial(message_passing_implicit, contraction=c)
     for c in _SEMIRING_CONTRACTIONS
 ]
-_IMPLICIT_BALANCED_ORACLES = [
+_IMPLICIT_EXP_MATMUL_ORACLES = [
     functools.partial(message_passing_implicit, contraction=c)
-    for c in _BALANCED_CONTRACTIONS
+    for c in _EXP_MATMUL_CONTRACTIONS
 ]
 _implicit_materialized = functools.partial(
     message_passing_implicit, contraction=einsum_materialized
@@ -137,7 +138,7 @@ _STABLE_ORACLES = [
     message_passing_shafer_shenoy,
     ext_shafer_shenoy,
     *_IMPLICIT_SEMIRING_ORACLES,
-    *_IMPLICIT_BALANCED_ORACLES,
+    *_IMPLICIT_EXP_MATMUL_ORACLES,
 ]
 
 _DOMAIN = Domain(["a", "b", "c", "d"], [2, 3, 4, 5])
@@ -310,9 +311,9 @@ class TestMarginalOracles(unittest.TestCase):
   def test_max_reduction_matches_brute_force(self, oracle, cliques, total=10.0):
     """Max-marginal reduction matches brute-force max-marginals across cliques."""
     theta = CliqueVector.random(_DOMAIN, cliques)
-    mu1 = oracle(theta, total, semiring=einsum.MAX_PLUS)
+    mu1 = oracle(theta, total, semiring=Semiring.MAX_PLUS)
     mu2 = marginal_oracles.brute_force_marginals(
-        theta, total, semiring=einsum.MAX_PLUS
+        theta, total, semiring=Semiring.MAX_PLUS
     )
     self.assertEqual(mu1.domain, _DOMAIN)
     self.assertEqual(mu1.cliques, tuple(cliques))
@@ -322,12 +323,12 @@ class TestMarginalOracles(unittest.TestCase):
           mu1[cl].datavector(), mu2[cl].datavector(), atol=1e-5
       )
 
-  @parameterized.expand([einsum_semistable, _einsum_fused_balanced])
+  @parameterized.expand([einsum_semistable, _einsum_fused_exp_matmul])
   def test_logsumexp_only_contractions_reject_max_plus(self, contraction):
     theta = CliqueVector.random(_DOMAIN, [("a", "b"), ("b", "c")])
     with self.assertRaises(ValueError):
       message_passing_implicit(
-          theta, contraction=contraction, semiring=einsum.MAX_PLUS
+          theta, contraction=contraction, semiring=Semiring.MAX_PLUS
       )
 
   @parameterized.expand(
@@ -338,7 +339,7 @@ class TestMarginalOracles(unittest.TestCase):
               marginal_oracles.message_passing_fast,
           ]
           + _IMPLICIT_SEMIRING_ORACLES
-          + _IMPLICIT_BALANCED_ORACLES,
+          + _IMPLICIT_EXP_MATMUL_ORACLES,
           _CLIQUE_SETS,
       )
   )
@@ -410,12 +411,12 @@ class TestMarginalOracles(unittest.TestCase):
     seen_domains = []
 
     def recording_contraction(
-        log_factors, target_dom, semiring=einsum.LOG_SUM_EXP
+        log_factors, target_dom, semiring=Semiring.LOG_SUM_EXP
     ):
       seen_domains.append([frozenset(f.domain.attributes) for f in log_factors])
       return einsum_fused(log_factors, target_dom, semiring=semiring)
 
-    for sr in (einsum.LOG_SUM_EXP, einsum.MAX_PLUS):
+    for sr in (Semiring.LOG_SUM_EXP, Semiring.MAX_PLUS):
       seen_domains.clear()
       actual = message_passing_implicit(
           theta, 10.0, contraction=recording_contraction, semiring=sr
@@ -645,7 +646,7 @@ class TestConstrainedOracles(unittest.TestCase):
     cliques = [("A", "B"), ("Ap", "C")]
     constraints = _CONSTRAINT_CONFIGS[0]
     theta = CliqueVector.random(_CDOMAIN, cliques)
-    mu = oracle(theta, 5.0, constraints=constraints, semiring=einsum.MAX_PLUS)
+    mu = oracle(theta, 5.0, constraints=constraints, semiring=Semiring.MAX_PLUS)
     folded_cliques = list(theta.cliques)
     arrays = dict(theta.tables)
     for c in constraints:
@@ -656,7 +657,7 @@ class TestConstrainedOracles(unittest.TestCase):
         folded_cliques.append(cl)
     folded = CliqueVector(theta.domain, folded_cliques, arrays)
     baseline = marginal_oracles.brute_force_marginals(
-        folded, 5.0, semiring=einsum.MAX_PLUS
+        folded, 5.0, semiring=Semiring.MAX_PLUS
     )
     for cl in cliques:
       np.testing.assert_allclose(

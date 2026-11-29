@@ -1,15 +1,16 @@
-"""Semiring-generalized einsum primitives for JAX arrays.
+"""Semiring-generalized einsum for JAX arrays.
 
-Provides the ``Semiring`` dataclass with built-in ``STANDARD``,
-``LOG_SUM_EXP``, and ``MAX_PLUS`` instances, along with ``dot_general``,
-``einsum``, ``direct_einsum``, ``scan_einsum``, and ``plan_sequential_axes``.
+Provides ``einsum`` and ``Semiring``, with built-in ``Semiring.STANDARD``,
+``Semiring.LOG_SUM_EXP``, and ``Semiring.MAX_PLUS`` instances.
 """
+
+from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 import dataclasses
 import functools
 import math
-from typing import Any
+from typing import Any, ClassVar
 
 import jax
 from jax._src.core import Literal
@@ -21,12 +22,19 @@ import numpy as np
 class Semiring:
   """Algebraic semiring for generalized tensor contractions.
 
+  Built-in instances are available as ``Semiring.STANDARD``,
+  ``Semiring.LOG_SUM_EXP``, and ``Semiring.MAX_PLUS``.
+
   Attributes:
     combine: Binary elementwise product (e.g., ``jnp.multiply`` or ``jnp.add``).
     reduce: Axis reduction (e.g., ``jnp.sum``, ``logsumexp``, or ``jnp.max``).
     add: Binary accumulator matching ``reduce`` for sequential scans.
     zero: Additive identity scalar for ``add``.
   """
+
+  STANDARD: ClassVar[Semiring]
+  LOG_SUM_EXP: ClassVar[Semiring]
+  MAX_PLUS: ClassVar[Semiring]
 
   combine: Callable[[jax.Array, jax.Array], jax.Array]
   reduce: Callable[[jax.Array, int | Sequence[int]], jax.Array]
@@ -54,14 +62,16 @@ def _p_logsumexp(val: jax.Array, axes: tuple[str, ...]) -> jax.Array:
   return jnp.where(all_neg_inf, -jnp.inf, m + jnp.log(safe_s))
 
 
-STANDARD = Semiring(combine=jnp.multiply, reduce=jnp.sum, add=jnp.add, zero=0.0)
-LOG_SUM_EXP = Semiring(
+Semiring.STANDARD = Semiring(
+    combine=jnp.multiply, reduce=jnp.sum, add=jnp.add, zero=0.0
+)
+Semiring.LOG_SUM_EXP = Semiring(
     combine=jnp.add,
     reduce=_safe_logsumexp,
     add=jnp.logaddexp,
     zero=-jnp.inf,
 )
-MAX_PLUS = Semiring(
+Semiring.MAX_PLUS = Semiring(
     combine=jnp.add, reduce=jnp.max, add=jnp.maximum, zero=-jnp.inf
 )
 
@@ -108,50 +118,6 @@ def _semiring_dot_general(
   return reduce_fn(combined, 3).reshape(out_shape)
 
 
-def dot_general(
-    lhs: jax.typing.ArrayLike,
-    rhs: jax.typing.ArrayLike,
-    dimension_numbers: jax.lax.DotDimensionNumbers,
-    precision: jax.lax.PrecisionLike = None,
-    preferred_element_type: jax.typing.DTypeLike | None = None,
-    *,
-    semiring: Semiring = STANDARD,
-) -> jax.Array:
-  """Computes a generalized dot product of two arrays over a semiring.
-
-  Args:
-    lhs: Left-hand side array-like input.
-    rhs: Right-hand side array-like input.
-    dimension_numbers: Contraction and batch dimension numbers.
-    precision: Optional precision forwarded on the ``STANDARD`` fast path.
-    preferred_element_type: Optional output dtype on the ``STANDARD`` fast path.
-    semiring: Semiring specifying the combine and reduce operations.
-
-  Returns:
-    Result of the generalized dot product.
-  """
-  dtype = jnp.result_type(lhs, rhs)
-  lhs_arr = jnp.asarray(lhs, dtype=dtype)
-  rhs_arr = jnp.asarray(rhs, dtype=dtype)
-  if semiring == STANDARD:
-    return jax.lax.dot_general(
-        lhs_arr,
-        rhs_arr,
-        dimension_numbers,
-        precision=precision,
-        preferred_element_type=preferred_element_type,
-    )
-  return _semiring_dot_general(
-      lhs_arr,
-      rhs_arr,
-      dimension_numbers,
-      precision=precision,
-      preferred_element_type=preferred_element_type,
-      combine_fn=semiring.combine,
-      reduce_fn=semiring.reduce,
-  )
-
-
 def _rewrite_reduce_sum(
     fn: Callable[..., jax.Array],
     operands: Sequence[jax.typing.ArrayLike],
@@ -187,7 +153,7 @@ def _rewrite_reduce_sum(
   return outvar.val if isinstance(outvar, Literal) else env[outvar]
 
 
-def _balanced_logsumexp_dot_general(
+def _exp_matmul_dot_general(
     lhs: jax.Array,
     rhs: jax.Array,
     dimension_numbers: jax.lax.DotDimensionNumbers,
@@ -246,11 +212,11 @@ def _balanced_logsumexp_dot_general(
 def einsum(
     subscripts: str,
     *operands: jax.typing.ArrayLike,
-    semiring: Semiring = STANDARD,
+    semiring: Semiring = Semiring.STANDARD,
     optimize: str | bool | list[tuple[int, ...]] = "auto",
     precision: jax.lax.PrecisionLike = None,
     max_intermediate_gb: float | None = None,
-    balanced: bool = False,
+    exp_matmul: bool = False,
     sharded: bool = False,
 ) -> jax.Array:
   """Computes a generalized einsum over the given semiring.
@@ -261,18 +227,19 @@ def einsum(
     semiring: Semiring specifying the combine and reduce operations.
     optimize: Contraction order strategy passed to ``jnp.einsum``.
     precision: Optional precision forwarded to ``jnp.einsum``.
-    max_intermediate_gb: Optional GB budget for intermediates; when set,
-      automatically scans over axes via ``plan_sequential_axes`` as needed.
-    balanced: If True (``LOG_SUM_EXP`` only), accelerate matrix contractions
-      via balanced matmuls (fast, ``-inf``-safe, up to ~1,400 nats in float64).
+    max_intermediate_gb: Optional GB budget for intermediates; scans axes
+      sequentially when exceeded.
+    exp_matmul: If True (``Semiring.LOG_SUM_EXP`` only), accelerate matrix
+      contractions via balanced exp-space matmuls (fast, ``-inf``-safe, up to
+      ~1,400 nats in float64).
     sharded: If True, shard axes across all JAX devices via ``jax.shard_map``.
 
   Returns:
     Result of the einsum contraction.
   """
-  if balanced:
-    if semiring != LOG_SUM_EXP:
-      raise ValueError("balanced=True only supports LOG_SUM_EXP.")
+  if exp_matmul:
+    if semiring != Semiring.LOG_SUM_EXP:
+      raise ValueError("exp_matmul=True only supports Semiring.LOG_SUM_EXP.")
     dtype = jnp.result_type(*operands, jnp.float32)
     operands = tuple(jnp.asarray(x, dtype=dtype) for x in operands)
 
@@ -282,7 +249,7 @@ def einsum(
         optimize=optimize,
         precision=precision,
         max_intermediate_gb=max_intermediate_gb,
-        balanced=balanced,
+        exp_matmul=exp_matmul,
     )
     return _sharded_einsum(
         subscripts, *operands, semiring=semiring, einsum_fn=inner
@@ -293,16 +260,16 @@ def einsum(
     max_elements = max(1, int(max_intermediate_gb * 1e9) // itemsize)
     plan_opt = optimize if isinstance(optimize, (str, bool)) else "auto"
     shapes = [jnp.shape(x) for x in operands]
-    sequential = plan_sequential_axes(
+    sequential = _plan_sequential_axes(
         subscripts, shapes, max_elements, optimize=plan_opt
     )
     inner = functools.partial(
         einsum,
         optimize=optimize,
         precision=precision,
-        balanced=balanced,
+        exp_matmul=exp_matmul,
     )
-    return scan_einsum(
+    return _scan_einsum(
         subscripts,
         *operands,
         sequential=sequential,
@@ -310,7 +277,7 @@ def einsum(
         einsum_fn=inner,
     )
 
-  if semiring == STANDARD:
+  if semiring == Semiring.STANDARD:
     return jnp.einsum(
         subscripts, *operands, optimize=optimize, precision=precision
     )
@@ -318,8 +285,8 @@ def einsum(
   # Trace with jnp.sum so reduce_sum inside semiring.reduce (e.g. logsumexp)
   # is not rewritten recursively.
   dot_fn = (
-      _balanced_logsumexp_dot_general
-      if balanced
+      _exp_matmul_dot_general
+      if exp_matmul
       else functools.partial(
           _semiring_dot_general, combine_fn=semiring.combine, reduce_fn=jnp.sum
       )
@@ -389,29 +356,15 @@ def _parse_formula(
   return in_terms, out_str, sizes
 
 
-def scan_einsum(
+def _scan_einsum(
     formula: str,
     *arrays: jax.typing.ArrayLike,
     sequential: str = "",
-    semiring: Semiring = STANDARD,
+    semiring: Semiring = Semiring.STANDARD,
     einsum_fn: Callable[..., jax.Array] = einsum,
     **kwargs,
 ) -> jax.Array:
-  """Executes an einsum sequentially across specified axes to bound memory.
-
-  Args:
-    formula: Explicit einsum formula of the form ``"in1,in2->out"``.
-    *arrays: Input arrays to contract.
-    sequential: Axis labels to loop over sequentially via ``lax.map`` /
-      ``lax.scan``.
-    semiring: Semiring forwarded to ``einsum_fn`` and used for accumulation.
-    einsum_fn: Inner contraction callable accepting ``semiring=`` (default:
-      ``einsum``).
-    **kwargs: Extra keyword arguments forwarded to ``einsum_fn``.
-
-  Returns:
-    The contracted array.
-  """
+  """Executes an einsum sequentially across specified axes to bound memory."""
   arrs = tuple(jnp.asarray(a) for a in arrays)
   if not sequential:
     return einsum_fn(formula, *arrs, semiring=semiring, **kwargs)
@@ -430,7 +383,7 @@ def scan_einsum(
 
   def small_einsum(i):
     new_arrays = _get_subarrays(arrs, ax_dims, i)
-    return scan_einsum(
+    return _scan_einsum(
         new_formula,
         *new_arrays,
         sequential=sequential[1:],
@@ -486,7 +439,7 @@ _COLLECTIVES: dict[
 def _sharded_einsum(
     formula: str,
     *arrays: jax.typing.ArrayLike,
-    semiring: Semiring = STANDARD,
+    semiring: Semiring = Semiring.STANDARD,
     einsum_fn: Callable[..., jax.Array] = einsum,
     **kwargs,
 ) -> jax.Array:
@@ -541,21 +494,12 @@ def _sharded_einsum(
   return sharded_kernel(arrs)
 
 
-def direct_einsum(
+def _direct_einsum(
     subscripts: str,
     *operands: jax.typing.ArrayLike,
-    semiring: Semiring = STANDARD,
+    semiring: Semiring = Semiring.STANDARD,
 ) -> jax.Array:
-  """Computes an einsum by materializing the joint tensor and reducing once.
-
-  Args:
-    subscripts: Explicit einsum formula of the form ``"in1,in2->out"``.
-    *operands: Arrays to contract.
-    semiring: Semiring specifying the combine and reduce operations.
-
-  Returns:
-    Result of the contraction.
-  """
+  """Computes an einsum by materializing the joint tensor and reducing once."""
   arrs = [jnp.asarray(x) for x in operands]
   in_terms, out_str, sizes = _parse_formula(subscripts, [a.shape for a in arrs])
 
@@ -578,28 +522,17 @@ def direct_einsum(
   return semiring.reduce(combined, elim) if elim else combined
 
 
-def plan_sequential_axes(
+def _plan_sequential_axes(
     formula: str,
     shapes: Sequence[tuple[int, ...]],
     max_intermediate_elements: int,
     *,
     optimize: str | bool = "auto",
 ) -> str:
-  """Plans sequential axes to keep the largest einsum intermediate within budget.
-
-  Greedily peels the smallest axis belonging to the largest tensor in the
-  ``jnp.einsum_path`` contraction tree until the peak intermediate has at most
-  ``max_intermediate_elements`` entries.
-
-  Args:
-    formula: Explicit einsum formula of the form ``"in1,in2->out"``.
-    shapes: Shape tuple for each input operand in ``formula``.
-    max_intermediate_elements: Maximum allowed elements in any intermediate.
-    optimize: Contraction order strategy passed to ``jnp.einsum_path``.
-
-  Returns:
-    String of axis labels to execute sequentially in ``scan_einsum``.
-  """
+  """Plans sequential axes to keep the largest einsum intermediate within budget."""
+  # Greedily peel the smallest axis belonging to the largest tensor in the
+  # jnp.einsum_path contraction tree until the peak intermediate has at most
+  # max_intermediate_elements entries.
   in_terms, out_str, sizes = _parse_formula(formula, shapes)
   peeled: list[str] = []
 
