@@ -51,6 +51,23 @@ _COMPILE_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=2)
 CALLBACK_EVERY = 50
 
 
+def _replicate(tree: Any) -> Any:
+  """Pins pytree leaves to a canonical replicated sharding across devices."""
+  # Per-contraction shard_map meshes inside einsum can tag outputs with
+  # different meshes; pinning inputs and outputs avoids round-to-round recompiles.
+  if jax.device_count() <= 1:
+    return tree
+  mesh = jax.sharding.Mesh(jax.devices(), ("_dev",))
+  rep = jax.sharding.NamedSharding(mesh, jax.P())
+
+  def _pin(x: jax.Array | jax.ShapeDtypeStruct) -> Any:
+    if isinstance(x, jax.ShapeDtypeStruct):
+      return x.update(sharding=rep)
+    return jax.device_put(x, rep)
+
+  return jax.tree.map(_pin, tree)
+
+
 def _extract_potentials(
     warm_start: Model | CliqueVector | None,
     domain: Domain,
@@ -328,6 +345,7 @@ class Estimator(ABC):
     )
     # De-alias so that donate_argnames in _multi_step is safe.
     state = jax.tree.map(jnp.copy, state)
+    state = _replicate(state)
     prev_gap = np.inf
     for _ in range(math.ceil(iters / CALLBACK_EVERY)):
       state = self._multi_step(state, loss_fn, known_total, constraints)
@@ -350,7 +368,8 @@ class Estimator(ABC):
     def step(s, _):
       return self._step(s, loss_fn, known_total, constraints), None
 
-    return jax.lax.scan(step, state, None, length=CALLBACK_EVERY)[0]
+    state = jax.lax.scan(step, state, None, length=CALLBACK_EVERY)[0]
+    return _replicate(state)
 
   def precompile(
       self,
@@ -378,11 +397,12 @@ class Estimator(ABC):
 
     loss_fn = marginal_loss.from_linear_measurements(all_measurements, domain)
     abstract_state = jax.eval_shape(
-        functools.partial(self._init, domain),
+        lambda *a, **kw: jax.tree.map(jnp.copy, self._init(domain, *a, **kw)),
         loss_fn,
         1.0,
         constraints=constraints,
     )
+    abstract_state = _replicate(abstract_state)
     abstract_constraints = jax.eval_shape(lambda x: x, constraints)
     lowered = self._multi_step.lower(
         self, abstract_state, loss_fn, 1.0, abstract_constraints

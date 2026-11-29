@@ -31,9 +31,13 @@ cache; several such bugs motivated this file:
 """
 
 import contextlib
+import functools
 import importlib
+import os
 import unittest
 from unittest import mock
+
+os.environ.setdefault("XLA_FLAGS", "--xla_force_host_platform_device_count=4")
 
 import jax
 import jax.numpy as jnp
@@ -190,6 +194,28 @@ class TestEstimatorPrecompileReuse(unittest.TestCase):
             iters=2 * estimation.CALLBACK_EVERY + 1,
         )
       self.assertEqual(counter["n"], 1)
+
+  def test_sharded_oracle_reuses_cache(self):
+    # Sharded contractions use per-contraction meshes; Estimator must pin state
+    # to a canonical replicated sharding so precompile and rounds compile once.
+    sharded = functools.partial(
+        marginal_oracles.message_passing_implicit, sharded=True
+    )
+    with _x64(True):
+      jax.clear_caches()
+      est = estimation.MirrorDescent(marginal_oracle=sharded)
+      meas = _measurements(total=100.0)
+      with _count_multi_step_traces() as counter:
+        est.precompile(_DOMAIN, meas).result()
+        after_precompile = counter["n"]
+        self.assertGreaterEqual(after_precompile, 1)
+        est.estimate(
+            _DOMAIN,
+            meas,
+            known_total=100.0,
+            iters=2 * estimation.CALLBACK_EVERY + 1,
+        )
+        self.assertEqual(counter["n"], after_precompile)
 
 
 class TestKnownTotalDtype(unittest.TestCase):
