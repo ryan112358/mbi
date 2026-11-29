@@ -46,6 +46,28 @@ MAX_PLUS = Semiring(
 )
 
 
+def _canonicalize_dot(
+    lhs: jax.Array,
+    rhs: jax.Array,
+    dimension_numbers: jax.lax.DotDimensionNumbers,
+) -> tuple[jax.Array, jax.Array, tuple[int, ...]]:
+  # Permute and reshape lhs to (B, M, K) and rhs to (B, K, N).
+  (lhs_c, rhs_c), (lhs_b, rhs_b) = dimension_numbers
+  lhs_o = [i for i in range(lhs.ndim) if i not in set(lhs_c) | set(lhs_b)]
+  rhs_o = [i for i in range(rhs.ndim) if i not in set(rhs_c) | set(rhs_b)]
+  b_shape = tuple(lhs.shape[i] for i in lhs_b)
+  m_shape = tuple(lhs.shape[i] for i in lhs_o)
+  n_shape = tuple(rhs.shape[i] for i in rhs_o)
+  k_shape = tuple(lhs.shape[i] for i in lhs_c)
+  a = jnp.transpose(lhs, list(lhs_b) + lhs_o + list(lhs_c)).reshape(
+      math.prod(b_shape), math.prod(m_shape), math.prod(k_shape)
+  )
+  b = jnp.transpose(rhs, list(rhs_b) + list(rhs_c) + rhs_o).reshape(
+      math.prod(b_shape), math.prod(k_shape), math.prod(n_shape)
+  )
+  return a, b, b_shape + m_shape + n_shape
+
+
 def _semiring_dot_general(
     lhs: jax.Array,
     rhs: jax.Array,
@@ -58,36 +80,12 @@ def _semiring_dot_general(
 ) -> jax.Array:
   """Broadcasts lhs and rhs, applies combine_fn, and reduces contracted dims."""
   del precision, preferred_element_type  # unused
-
-  (lhs_contract, rhs_contract), (lhs_batch, rhs_batch) = dimension_numbers
-
-  lhs_used = set(lhs_contract) | set(lhs_batch)
-  lhs_other = [i for i in range(lhs.ndim) if i not in lhs_used]
-
-  rhs_used = set(rhs_contract) | set(rhs_batch)
-  rhs_other = [i for i in range(rhs.ndim) if i not in rhs_used]
-
-  lhs_perm = list(lhs_batch) + lhs_other + list(lhs_contract)
-  rhs_perm = list(rhs_batch) + rhs_other + list(rhs_contract)
-
-  lhs_permuted = jnp.transpose(lhs, axes=lhs_perm)
-  rhs_permuted = jnp.transpose(rhs, axes=rhs_perm)
-
-  n_batch = len(lhs_batch)
-  n_lhs_other = len(lhs_other)
-  n_rhs_other = len(rhs_other)
-  n_contract = len(lhs_contract)
-
-  lhs_new_axes = tuple(n_batch + n_lhs_other + i for i in range(n_rhs_other))
-  rhs_new_axes = tuple(n_batch + i for i in range(n_lhs_other))
-  lhs_expanded = jnp.expand_dims(lhs_permuted, axis=lhs_new_axes)
-  rhs_expanded = jnp.expand_dims(rhs_permuted, axis=rhs_new_axes)
-
-  combined = combine_fn(lhs_expanded, rhs_expanded)
-  if not n_contract:
-    return combined
-  contract_axes = tuple(range(combined.ndim - n_contract, combined.ndim))
-  return reduce_fn(combined, contract_axes)
+  a, b, out_shape = _canonicalize_dot(lhs, rhs, dimension_numbers)
+  # Combine on (B, M, N, K) so the contracted reduction sits on trailing axis 3.
+  combined = combine_fn(a[:, :, None, :], jnp.swapaxes(b, 1, 2)[:, None, :, :])
+  if not dimension_numbers[0][0]:
+    return combined.reshape(out_shape)
+  return reduce_fn(combined, 3).reshape(out_shape)
 
 
 def dot_general(
@@ -169,6 +167,59 @@ def _rewrite_reduce_sum(
   return outvar.val if isinstance(outvar, Literal) else env[outvar]
 
 
+def _balanced_logsumexp_dot_general(
+    lhs: jax.Array,
+    rhs: jax.Array,
+    dimension_numbers: jax.lax.DotDimensionNumbers,
+    precision: jax.lax.PrecisionLike = None,
+    preferred_element_type: jax.typing.DTypeLike | None = None,
+) -> jax.Array:
+  # Log-space dot_general using shared-axis balancing and dynamic +B bias
+  # to run true matrix contractions via jnp.matmul.
+  (lhs_c, _), (lhs_b, _) = dimension_numbers
+  if not lhs_c or len(lhs_c) + len(lhs_b) in (lhs.ndim, rhs.ndim):
+    return _semiring_dot_general(
+        lhs, rhs, dimension_numbers, combine_fn=jnp.add, reduce_fn=jnp.sum
+    )
+
+  a, b, out_shape = _canonicalize_dot(lhs, rhs, dimension_numbers)
+  # Rescaling shifts (c, sa, sb, bias) cancel identically in the forward
+  # value, so stop_gradient gives exact derivatives and avoids NaN leaks.
+  ka, kb = jnp.max(a, axis=1), jnp.max(b, axis=2)
+  valid = jnp.isfinite(ka) & jnp.isfinite(kb)
+  c = jax.lax.stop_gradient(
+      0.5 * (jnp.where(valid, ka, 0.0) - jnp.where(valid, kb, 0.0))
+  ).astype(a.dtype)
+  a, b = a - c[:, None, :], b + c[:, :, None]
+
+  ma = jnp.max(a, axis=2, keepdims=True)
+  mb = jnp.max(b, axis=1, keepdims=True)
+  sa = jax.lax.stop_gradient(jnp.where(jnp.isneginf(ma), 0.0, ma))
+  sb = jax.lax.stop_gradient(jnp.where(jnp.isneginf(mb), 0.0, mb))
+
+  # Minimal exponent bias to prevent underflow (0 on normal spans to avoid
+  # float32 cancellation in log(prod) - 2*bias).
+  finfo = jnp.finfo(a.dtype)
+  max_exp = float(np.log(float(finfo.max))) - 5.0
+  min_norm = -float(np.log(float(finfo.tiny))) - 5.0
+  b_max = max(0.0, 0.5 * (max_exp - math.log(max(a.shape[2], 1))))
+  span_a = jnp.max(jnp.where(jnp.isfinite(a), sa - a, 0.0))
+  span_b = jnp.max(jnp.where(jnp.isfinite(b), sb - b, 0.0))
+  b_need = jnp.maximum(
+      jnp.maximum(span_a - min_norm, span_b - min_norm),
+      0.5 * (span_a + span_b - min_norm),
+  )
+  bias = jax.lax.stop_gradient(jnp.clip(b_need, 0.0, b_max)).astype(a.dtype)
+
+  prod = jnp.matmul(
+      jnp.exp(a - sa + bias),
+      jnp.exp(b - sb + bias),
+      precision=precision,
+      preferred_element_type=preferred_element_type,
+  )
+  return (jnp.log(prod) + sa + sb - 2.0 * bias).reshape(out_shape)
+
+
 def einsum(
     subscripts: str,
     *operands: jax.typing.ArrayLike,
@@ -176,6 +227,7 @@ def einsum(
     optimize: str | bool | list[tuple[int, ...]] = "auto",
     precision: jax.lax.PrecisionLike = None,
     max_intermediate_gb: float | None = None,
+    balanced: bool = False,
 ) -> jax.Array:
   """Computes a generalized einsum over the given semiring.
 
@@ -184,13 +236,21 @@ def einsum(
     *operands: Arrays to contract.
     semiring: Semiring specifying the combine and reduce operations.
     optimize: Contraction order strategy passed to ``jnp.einsum``.
-    precision: Optional precision forwarded on the ``STANDARD`` fast path.
+    precision: Optional precision forwarded to ``jnp.einsum``.
     max_intermediate_gb: Optional GB budget for intermediates; when set,
       automatically scans over axes via ``plan_sequential_axes`` as needed.
+    balanced: If True (``LOG_SUM_EXP`` only), accelerate matrix contractions
+      via balanced matmuls (fast, ``-inf``-safe, up to ~1,400 nats in float64).
 
   Returns:
     Result of the einsum contraction.
   """
+  if balanced:
+    if semiring != LOG_SUM_EXP:
+      raise ValueError("balanced=True only supports LOG_SUM_EXP.")
+    dtype = jnp.result_type(*operands, jnp.float32)
+    operands = tuple(jnp.asarray(x, dtype=dtype) for x in operands)
+
   if max_intermediate_gb is not None:
     itemsize = jnp.result_type(*operands).itemsize
     max_elements = max(1, int(max_intermediate_gb * 1e9) // itemsize)
@@ -199,17 +259,20 @@ def einsum(
     sequential = plan_sequential_axes(
         subscripts, shapes, max_elements, optimize=plan_opt
     )
-    if sequential:
-      inner = functools.partial(
-          einsum, semiring=semiring, optimize=optimize, precision=precision
-      )
-      return scan_einsum(
-          subscripts,
-          *operands,
-          sequential=sequential,
-          semiring=semiring,
-          einsum_fn=inner,
-      )
+    inner = functools.partial(
+        einsum,
+        semiring=semiring,
+        optimize=optimize,
+        precision=precision,
+        balanced=balanced,
+    )
+    return scan_einsum(
+        subscripts,
+        *operands,
+        sequential=sequential,
+        semiring=semiring,
+        einsum_fn=inner,
+    )
 
   if semiring == STANDARD:
     return jnp.einsum(
@@ -218,12 +281,22 @@ def einsum(
 
   # Trace with jnp.sum so reduce_sum inside semiring.reduce (e.g. logsumexp)
   # is not rewritten recursively.
-  dot_fn = functools.partial(
-      _semiring_dot_general, combine_fn=semiring.combine, reduce_fn=jnp.sum
+  dot_fn = (
+      _balanced_logsumexp_dot_general
+      if balanced
+      else functools.partial(
+          _semiring_dot_general, combine_fn=semiring.combine, reduce_fn=jnp.sum
+      )
   )
 
   def f(*args):
-    return jnp.einsum(subscripts, *args, optimize=optimize, _dot_general=dot_fn)
+    return jnp.einsum(
+        subscripts,
+        *args,
+        optimize=optimize,
+        precision=precision,
+        _dot_general=dot_fn,
+    )
 
   return _rewrite_reduce_sum(f, operands, semiring.reduce)
 

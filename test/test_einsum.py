@@ -68,7 +68,15 @@ _ENGINES = [
     ),
     ("scan_all", _scan_all_axes),
 ]
-_ALL_ENGINES = [("direct", direct_einsum)] + _ENGINES
+_BALANCED_ENGINES = [
+    ("einsum_balanced", functools.partial(einsum, balanced=True)),
+    (
+        "einsum_balanced_budget",
+        functools.partial(einsum, balanced=True, max_intermediate_gb=64e-9),
+    ),
+]
+_LOG_SUM_EXP_ENGINES = _ENGINES + _BALANCED_ENGINES
+_ALL_LOG_SUM_EXP_ENGINES = [("direct", direct_einsum)] + _LOG_SUM_EXP_ENGINES
 
 _FORMULAS = [
     ("chain5", "ab,bc,cd,de->ae", {"a": 3, "b": 4, "c": 5, "d": 3, "e": 4}),
@@ -194,7 +202,7 @@ class TestEinsumEngines(unittest.TestCase):
   @parameterized.expand([
       (f"{e_name}_{f_name}", engine, formula, sizes)
       for (e_name, engine), (f_name, formula, sizes) in itertools.product(
-          _ENGINES, _FORMULAS
+          _LOG_SUM_EXP_ENGINES, _FORMULAS
       )
   ])
   def test_engine_matches_direct_across_formulas(
@@ -220,12 +228,18 @@ class TestEinsumEngines(unittest.TestCase):
     expected = direct_einsum(formula, *operands, semiring=semiring)
     np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-5)
 
-  @parameterized.expand([
-      (f"{e_name}_{s_name}", engine, sr)
-      for (e_name, engine), (s_name, sr) in itertools.product(
-          _ENGINES, _LOG_SEMIRINGS
-      )
-  ])
+  @parameterized.expand(
+      [
+          (f"{e_name}_{s_name}", engine, sr)
+          for (e_name, engine), (s_name, sr) in itertools.product(
+              _ENGINES, _LOG_SEMIRINGS
+          )
+      ]
+      + [
+          (f"{e_name}_logsumexp", engine, LOG_SUM_EXP)
+          for e_name, engine in _BALANCED_ENGINES
+      ]
+  )
   def test_neg_inf_constraints_match_direct(self, _name, engine, semiring):
     a = jnp.array([[0.0, -jnp.inf, 1.0], [-jnp.inf, -jnp.inf, -jnp.inf]])
     b = jnp.array([[-jnp.inf, 2.0], [3.0, -jnp.inf], [-jnp.inf, 4.0]])
@@ -234,7 +248,7 @@ class TestEinsumEngines(unittest.TestCase):
     expected = direct_einsum("ij,jk,k->ik", a, b, c, semiring=semiring)
     np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-5)
 
-  @parameterized.expand(_ALL_ENGINES)
+  @parameterized.expand(_ALL_LOG_SUM_EXP_ENGINES)
   def test_neg_inf_grad_is_finite(self, _name, engine):
     a = jnp.array([[0.0, -jnp.inf, 1.0], [2.0, -jnp.inf, 0.5]])
     b = jnp.array([[1.0, 2.0], [3.0, -jnp.inf], [0.5, 4.0]])
@@ -249,15 +263,32 @@ class TestEinsumEngines(unittest.TestCase):
     self.assertTrue(bool(jnp.all(jnp.isfinite(ga))))
     self.assertTrue(bool(jnp.all(jnp.isfinite(gb))))
 
-  @parameterized.expand(_ALL_ENGINES)
+  @parameterized.expand(_ALL_LOG_SUM_EXP_ENGINES)
   def test_jit_and_vmap(self, _name, engine):
     fn = jax.jit(
-        jax.vmap(lambda x, y: engine("ij,jk->ik", x, y, semiring=MAX_PLUS))
+        jax.vmap(lambda x, y: engine("ij,jk->ik", x, y, semiring=LOG_SUM_EXP))
     )
     x = jnp.array([[[1.0, 2.0], [3.0, 4.0]]])
     y = jnp.array([[[5.0, 6.0], [7.0, 8.0]]])
-    expected = jnp.array([[[9.0, 10.0], [11.0, 12.0]]])
-    np.testing.assert_allclose(fn(x, y), expected)
+    expected = jax.vmap(
+        lambda a, b: direct_einsum("ij,jk->ik", a, b, semiring=LOG_SUM_EXP)
+    )(x, y)
+    np.testing.assert_allclose(fn(x, y), expected, rtol=1e-5, atol=1e-5)
+
+  def test_balanced_wide_span_and_validation(self):
+    # Wide span whose sum exceeds single-sided exp range (~88 f32 / ~709 f64)
+    # stays exact thanks to +B doubling and c_k balancing.
+    span = 500.0 if jnp.asarray(0.0).dtype == jnp.float64 else 60.0
+    a = jnp.array([[0.0, -span], [-span, 0.0]])
+    b = jnp.array([[-span, 0.0], [0.0, -span]])
+    np.testing.assert_allclose(
+        einsum("ij,jk->ik", a, b, semiring=LOG_SUM_EXP, balanced=True),
+        direct_einsum("ij,jk->ik", a, b, semiring=LOG_SUM_EXP),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+    with self.assertRaises(ValueError):
+      einsum("ij,jk->ik", a, b, semiring=MAX_PLUS, balanced=True)
 
 
 class TestPlanSequentialAxesAndValidation(unittest.TestCase):

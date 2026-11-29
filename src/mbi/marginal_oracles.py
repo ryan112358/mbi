@@ -184,6 +184,7 @@ def einsum_fused(
     semiring: einsum.Semiring = einsum.LOG_SUM_EXP,
     *,
     max_intermediate_gb: float | None = 1.0,
+    balanced: bool = False,
 ) -> Factor:
   """Compute the log-space sum-product using ``einsum.einsum``.
 
@@ -198,6 +199,8 @@ def einsum_fused(
       semiring: Log-space semiring (default: ``einsum.LOG_SUM_EXP``).
       max_intermediate_gb: Maximum GB per intermediate tensor, or ``None`` to
         disable sequential scanning (default: 1.0).
+      balanced: If True (``LOG_SUM_EXP`` only), accelerate matrix contractions
+        via balanced matmuls (fast, ``-inf``-safe, bounded-span fast path).
 
   Returns:
       A Factor over *dom* in log space.
@@ -206,6 +209,7 @@ def einsum_fused(
       einsum.einsum,
       semiring=semiring,
       max_intermediate_gb=max_intermediate_gb,
+      balanced=balanced,
   )
   return sum_product(log_factors, dom, einsum_fn=einsum_fn)
 
