@@ -351,6 +351,67 @@ class TestMarginalOracles(unittest.TestCase):
     mesh = marginal_oracles._shard_mesh(merged, dom)
     self.assertEqual(dict(mesh.shape), {"a": 2, "b": 2})
 
+  def test_merge_subset_factors(self):
+    dom = Domain(["a", "b", "c"], [2, 3, 4])
+    factors = [
+        Factor.random(dom.project(["a"])),
+        Factor.random(dom.project(["a"])),
+        Factor.random(dom.project(["b", "a"])),
+        Factor.random(dom.project(["a", "b"])),
+        Factor.random(dom.project(["b", "c"])),
+        Factor(Domain([], []), jnp.array(1.5)),
+    ]
+    merged = marginal_oracles._merge_subset_factors(factors, dom)
+    self.assertEqual(len(merged), 2)
+    merged_sets = {frozenset(f.domain.attributes) for f in merged}
+    self.assertEqual(
+        merged_sets, {frozenset({"a", "b"}), frozenset({"b", "c"})}
+    )
+    expected = functools.reduce(lambda x, y: x + y, factors)
+    actual = functools.reduce(lambda x, y: x + y, merged).transpose(
+        expected.domain.attributes
+    )
+    np.testing.assert_allclose(actual.values, expected.values, atol=1e-5)
+
+  def test_implicit_passes_maximal_non_nested_factors(self):
+    # Star hub ("a", "b") with multiple leaf neighbors sharing separator ("a",)
+    # plus nested 1-way/2-way potentials.
+    dom = Domain(["a", "b", "c", "d", "e"], [2, 3, 2, 2, 2])
+    cliques = [
+        ("a",),
+        ("a", "b"),
+        ("b", "a"),
+        ("a", "c"),
+        ("a", "d"),
+        ("a", "e"),
+    ]
+    theta = CliqueVector.random(dom, cliques)
+    seen_domains = []
+
+    def recording_contraction(
+        log_factors, target_dom, semiring=einsum.LOG_SUM_EXP
+    ):
+      seen_domains.append([frozenset(f.domain.attributes) for f in log_factors])
+      return einsum_fused(log_factors, target_dom, semiring=semiring)
+
+    for sr in (einsum.LOG_SUM_EXP, einsum.MAX_PLUS):
+      seen_domains.clear()
+      actual = message_passing_implicit(
+          theta, 10.0, contraction=recording_contraction, semiring=sr
+      )
+      expected = marginal_oracles.brute_force_marginals(
+          theta, 10.0, semiring=sr
+      )
+      for cl in cliques:
+        np.testing.assert_allclose(
+            actual[cl].datavector(), expected[cl].datavector(), atol=1e-5
+        )
+      for domains in seen_domains:
+        for i, d1 in enumerate(domains):
+          for j, d2 in enumerate(domains):
+            if i != j:
+              self.assertFalse(d1 <= d2, f"Nested factors passed: {domains}")
+
 
 class TestDefaultOracle(unittest.TestCase):
 
