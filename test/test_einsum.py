@@ -80,18 +80,18 @@ _ENGINES = [
         functools.partial(einsum, sharded=True, max_intermediate_gb=64e-9),
     ),
 ]
-_BALANCED_ENGINES = [
-    ("einsum_balanced", functools.partial(einsum, balanced=True)),
+_EXP_MATMUL_ENGINES = [
+    ("einsum_exp_matmul", functools.partial(einsum, exp_matmul=True)),
     (
-        "einsum_balanced_budget",
-        functools.partial(einsum, balanced=True, max_intermediate_gb=64e-9),
+        "einsum_exp_matmul_budget",
+        functools.partial(einsum, exp_matmul=True, max_intermediate_gb=64e-9),
     ),
     (
-        "einsum_sharded_balanced",
-        functools.partial(einsum, sharded=True, balanced=True),
+        "einsum_sharded_exp_matmul",
+        functools.partial(einsum, sharded=True, exp_matmul=True),
     ),
 ]
-_LOG_SUM_EXP_ENGINES = _ENGINES + _BALANCED_ENGINES
+_LOG_SUM_EXP_ENGINES = _ENGINES + _EXP_MATMUL_ENGINES
 _ALL_LOG_SUM_EXP_ENGINES = [("direct", _direct_einsum)] + _LOG_SUM_EXP_ENGINES
 
 _FORMULAS = [
@@ -265,7 +265,7 @@ class TestEinsumEngines(unittest.TestCase):
       ]
       + [
           (f"{e_name}_logsumexp", engine, Semiring.LOG_SUM_EXP)
-          for e_name, engine in _BALANCED_ENGINES
+          for e_name, engine in _EXP_MATMUL_ENGINES
       ]
   )
   def test_neg_inf_constraints_match_direct(self, _name, engine, semiring):
@@ -311,20 +311,22 @@ class TestEinsumEngines(unittest.TestCase):
     )(x, y)
     np.testing.assert_allclose(fn(x, y), expected, rtol=1e-5, atol=1e-5)
 
-  def test_balanced_wide_span_and_validation(self):
+  def test_exp_matmul_wide_span_and_validation(self):
     # Wide span whose sum exceeds single-sided exp range (~88 f32 / ~709 f64)
     # stays exact thanks to +B doubling and c_k balancing.
     span = 500.0 if jnp.asarray(0.0).dtype == jnp.float64 else 60.0
     a = jnp.array([[0.0, -span], [-span, 0.0]])
     b = jnp.array([[-span, 0.0], [0.0, -span]])
     np.testing.assert_allclose(
-        einsum("ij,jk->ik", a, b, semiring=Semiring.LOG_SUM_EXP, balanced=True),
+        einsum(
+            "ij,jk->ik", a, b, semiring=Semiring.LOG_SUM_EXP, exp_matmul=True
+        ),
         _direct_einsum("ij,jk->ik", a, b, semiring=Semiring.LOG_SUM_EXP),
         rtol=1e-5,
         atol=1e-5,
     )
     with self.assertRaises(ValueError):
-      einsum("ij,jk->ik", a, b, semiring=Semiring.MAX_PLUS, balanced=True)
+      einsum("ij,jk->ik", a, b, semiring=Semiring.MAX_PLUS, exp_matmul=True)
 
 
 class TestPlanSequentialAxesAndValidation(unittest.TestCase):

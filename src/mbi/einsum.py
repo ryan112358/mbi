@@ -153,7 +153,7 @@ def _rewrite_reduce_sum(
   return outvar.val if isinstance(outvar, Literal) else env[outvar]
 
 
-def _balanced_logsumexp_dot_general(
+def _exp_matmul_dot_general(
     lhs: jax.Array,
     rhs: jax.Array,
     dimension_numbers: jax.lax.DotDimensionNumbers,
@@ -216,7 +216,7 @@ def einsum(
     optimize: str | bool | list[tuple[int, ...]] = "auto",
     precision: jax.lax.PrecisionLike = None,
     max_intermediate_gb: float | None = None,
-    balanced: bool = False,
+    exp_matmul: bool = False,
     sharded: bool = False,
 ) -> jax.Array:
   """Computes a generalized einsum over the given semiring.
@@ -229,17 +229,17 @@ def einsum(
     precision: Optional precision forwarded to ``jnp.einsum``.
     max_intermediate_gb: Optional GB budget for intermediates; scans axes
       sequentially when exceeded.
-    balanced: If True (``Semiring.LOG_SUM_EXP`` only), accelerate matrix
-      contractions via balanced matmuls (fast, ``-inf``-safe, up to ~1,400 nats
-      in float64).
+    exp_matmul: If True (``Semiring.LOG_SUM_EXP`` only), accelerate matrix
+      contractions via balanced exp-space matmuls (fast, ``-inf``-safe, up to
+      ~1,400 nats in float64).
     sharded: If True, shard axes across all JAX devices via ``jax.shard_map``.
 
   Returns:
     Result of the einsum contraction.
   """
-  if balanced:
+  if exp_matmul:
     if semiring != Semiring.LOG_SUM_EXP:
-      raise ValueError("balanced=True only supports Semiring.LOG_SUM_EXP.")
+      raise ValueError("exp_matmul=True only supports Semiring.LOG_SUM_EXP.")
     dtype = jnp.result_type(*operands, jnp.float32)
     operands = tuple(jnp.asarray(x, dtype=dtype) for x in operands)
 
@@ -249,7 +249,7 @@ def einsum(
         optimize=optimize,
         precision=precision,
         max_intermediate_gb=max_intermediate_gb,
-        balanced=balanced,
+        exp_matmul=exp_matmul,
     )
     return _sharded_einsum(
         subscripts, *operands, semiring=semiring, einsum_fn=inner
@@ -267,7 +267,7 @@ def einsum(
         einsum,
         optimize=optimize,
         precision=precision,
-        balanced=balanced,
+        exp_matmul=exp_matmul,
     )
     return _scan_einsum(
         subscripts,
@@ -285,8 +285,8 @@ def einsum(
   # Trace with jnp.sum so reduce_sum inside semiring.reduce (e.g. logsumexp)
   # is not rewritten recursively.
   dot_fn = (
-      _balanced_logsumexp_dot_general
-      if balanced
+      _exp_matmul_dot_general
+      if exp_matmul
       else functools.partial(
           _semiring_dot_general, combine_fn=semiring.combine, reduce_fn=jnp.sum
       )
