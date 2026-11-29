@@ -59,8 +59,15 @@ def _bulk_variable_elimination_oracle(
 _einsum_fused_scanned = functools.partial(
     einsum_fused, max_intermediate_gb=64e-9
 )
+_einsum_fused_balanced = functools.partial(einsum_fused, balanced=True)
+_einsum_fused_balanced_scanned = functools.partial(
+    einsum_fused, balanced=True, max_intermediate_gb=64e-9
+)
 _einsum_sharded_fused = functools.partial(
     einsum_sharded, contraction=_einsum_fused_scanned
+)
+_einsum_sharded_balanced = functools.partial(
+    einsum_sharded, contraction=_einsum_fused_balanced_scanned
 )
 
 # Contraction functions for the IMPLICIT schedule.
@@ -71,11 +78,22 @@ _SEMIRING_CONTRACTIONS = [
     einsum_sharded,
     _einsum_sharded_fused,
 ]
-_CONTRACTIONS = _SEMIRING_CONTRACTIONS + [einsum_semistable]
+_BALANCED_CONTRACTIONS = [
+    _einsum_fused_balanced,
+    _einsum_fused_balanced_scanned,
+    _einsum_sharded_balanced,
+]
+_CONTRACTIONS = (
+    _SEMIRING_CONTRACTIONS + _BALANCED_CONTRACTIONS + [einsum_semistable]
+)
 
 _IMPLICIT_SEMIRING_ORACLES = [
     functools.partial(message_passing_implicit, contraction=c)
     for c in _SEMIRING_CONTRACTIONS
+]
+_IMPLICIT_BALANCED_ORACLES = [
+    functools.partial(message_passing_implicit, contraction=c)
+    for c in _BALANCED_CONTRACTIONS
 ]
 _implicit_materialized = functools.partial(
     message_passing_implicit, contraction=einsum_materialized
@@ -119,6 +137,7 @@ _STABLE_ORACLES = [
     message_passing_shafer_shenoy,
     ext_shafer_shenoy,
     *_IMPLICIT_SEMIRING_ORACLES,
+    *_IMPLICIT_BALANCED_ORACLES,
 ]
 
 _DOMAIN = Domain(["a", "b", "c", "d"], [2, 3, 4, 5])
@@ -303,11 +322,12 @@ class TestMarginalOracles(unittest.TestCase):
           mu1[cl].datavector(), mu2[cl].datavector(), atol=1e-5
       )
 
-  def test_einsum_semistable_rejects_non_logsumexp_semiring(self):
+  @parameterized.expand([einsum_semistable, _einsum_fused_balanced])
+  def test_logsumexp_only_contractions_reject_max_plus(self, contraction):
     theta = CliqueVector.random(_DOMAIN, [("a", "b"), ("b", "c")])
     with self.assertRaises(ValueError):
       message_passing_implicit(
-          theta, contraction=einsum_semistable, semiring=einsum.MAX_PLUS
+          theta, contraction=contraction, semiring=einsum.MAX_PLUS
       )
 
   @parameterized.expand(
@@ -317,7 +337,8 @@ class TestMarginalOracles(unittest.TestCase):
               message_passing_shafer_shenoy,
               marginal_oracles.message_passing_fast,
           ]
-          + _IMPLICIT_SEMIRING_ORACLES,
+          + _IMPLICIT_SEMIRING_ORACLES
+          + _IMPLICIT_BALANCED_ORACLES,
           _CLIQUE_SETS,
       )
   )
