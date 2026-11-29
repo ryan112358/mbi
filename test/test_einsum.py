@@ -9,16 +9,13 @@ os.environ.setdefault("XLA_FLAGS", "--xla_force_host_platform_device_count=4")
 import jax
 import jax.numpy as jnp
 from mbi.einsum import (
-    LOG_SUM_EXP,
-    MAX_PLUS,
-    STANDARD,
     Semiring,
+    _direct_einsum,
+    _plan_sequential_axes,
+    _scan_einsum,
+    _semiring_dot_general,
     _shard_mesh,
-    direct_einsum,
-    dot_general,
     einsum,
-    plan_sequential_axes,
-    scan_einsum,
 )
 import numpy as np
 from parameterized import parameterized
@@ -31,22 +28,22 @@ _MAX_PRODUCT = Semiring(
 )
 
 _SEMIRINGS = [
-    ("standard", STANDARD),
-    ("logsumexp", LOG_SUM_EXP),
-    ("max_plus", MAX_PLUS),
+    ("standard", Semiring.STANDARD),
+    ("logsumexp", Semiring.LOG_SUM_EXP),
+    ("max_plus", Semiring.MAX_PLUS),
     ("max_product", _MAX_PRODUCT),
 ]
 _LOG_SEMIRINGS = [
-    ("logsumexp", LOG_SUM_EXP),
-    ("max_plus", MAX_PLUS),
+    ("logsumexp", Semiring.LOG_SUM_EXP),
+    ("max_plus", Semiring.MAX_PLUS),
 ]
 
 
 def _scan_planned(
-    formula, *operands, semiring=STANDARD, budget=16, inner=einsum
+    formula, *operands, semiring=Semiring.STANDARD, budget=16, inner=einsum
 ):
-  axes = plan_sequential_axes(formula, [x.shape for x in operands], budget)
-  return scan_einsum(
+  axes = _plan_sequential_axes(formula, [x.shape for x in operands], budget)
+  return _scan_einsum(
       formula,
       *operands,
       sequential=axes,
@@ -55,11 +52,11 @@ def _scan_planned(
   )
 
 
-def _scan_all_axes(formula, *operands, semiring=STANDARD):
+def _scan_all_axes(formula, *operands, semiring=Semiring.STANDARD):
   in_part, out_part = formula.split("->")
   # Reverse order puts late output axes first, covering moveaxis pos >= 2.
   axes = "".join(dict.fromkeys(reversed(in_part.replace(",", "") + out_part)))
-  return scan_einsum(formula, *operands, sequential=axes, semiring=semiring)
+  return _scan_einsum(formula, *operands, sequential=axes, semiring=semiring)
 
 
 def _run(engine, formula, operands, semiring):
@@ -71,10 +68,10 @@ _ENGINES = [
     ("einsum_greedy", functools.partial(einsum, optimize="greedy")),
     ("einsum_optimal", functools.partial(einsum, optimize="optimal")),
     ("einsum_budget", functools.partial(einsum, max_intermediate_gb=64e-9)),
-    ("scan_none", functools.partial(scan_einsum, sequential="")),
+    ("scan_none", functools.partial(_scan_einsum, sequential="")),
     (
         "scan_planned_direct",
-        functools.partial(_scan_planned, inner=direct_einsum),
+        functools.partial(_scan_planned, inner=_direct_einsum),
     ),
     ("scan_all", _scan_all_axes),
     ("einsum_sharded", functools.partial(einsum, sharded=True)),
@@ -95,7 +92,7 @@ _BALANCED_ENGINES = [
     ),
 ]
 _LOG_SUM_EXP_ENGINES = _ENGINES + _BALANCED_ENGINES
-_ALL_LOG_SUM_EXP_ENGINES = [("direct", direct_einsum)] + _LOG_SUM_EXP_ENGINES
+_ALL_LOG_SUM_EXP_ENGINES = [("direct", _direct_einsum)] + _LOG_SUM_EXP_ENGINES
 
 _FORMULAS = [
     ("chain5", "ab,bc,cd,de->ae", {"a": 3, "b": 4, "c": 5, "d": 3, "e": 4}),
@@ -141,7 +138,7 @@ _DOT_GENERAL_CASES = [
 ]
 
 
-def _make_operands(formula, sizes, semiring=STANDARD, seed=0):
+def _make_operands(formula, sizes, semiring=Semiring.STANDARD, seed=0):
   rng = np.random.default_rng(seed)
   in_terms = formula.split("->")[0].split(",")
   operands = [
@@ -168,28 +165,38 @@ class TestDotGeneral(unittest.TestCase):
     rhs = jnp.asarray(rng.normal(size=r_shape))
     if semiring is _MAX_PRODUCT:
       lhs, rhs = jnp.abs(lhs), jnp.abs(rhs)
-    actual = dot_general(lhs, rhs, dims, semiring=semiring)
-    expected = direct_einsum(formula, lhs, rhs, semiring=semiring)
+    actual = _semiring_dot_general(
+        lhs, rhs, dims, combine_fn=semiring.combine, reduce_fn=semiring.reduce
+    )
+    expected = _direct_einsum(formula, lhs, rhs, semiring=semiring)
     np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-5)
 
   def test_custom_min_max_semiring(self):
     lhs = jnp.array([[1, 6], [5, 2]])
     rhs = jnp.array([[4, 3], [0, 7]])
     expected = jnp.array([[4, 3], [2, 5]])
-    actual = dot_general(lhs, rhs, (([1], [0]), ([], [])), semiring=_MIN_MAX)
+    actual = _semiring_dot_general(
+        lhs,
+        rhs,
+        (([1], [0]), ([], [])),
+        combine_fn=_MIN_MAX.combine,
+        reduce_fn=_MIN_MAX.reduce,
+    )
     np.testing.assert_array_equal(actual, expected)
 
   def test_empty_contraction_skips_reduce_sum_and_preserves_neg_inf_grad(self):
     def loss(u):
-      out = einsum("a,b->ab", u, jnp.array([1.0, 2.0]), semiring=LOG_SUM_EXP)
+      out = einsum(
+          "a,b->ab", u, jnp.array([1.0, 2.0]), semiring=Semiring.LOG_SUM_EXP
+      )
       return jnp.sum(jnp.where(jnp.isfinite(out), out, 0.0))
 
     grad = jax.grad(loss)(jnp.array([0.0, -jnp.inf]))
     np.testing.assert_allclose(grad, jnp.array([2.0, 0.0]))
 
     jaxpr = jax.make_jaxpr(
-        lambda x, y: dot_general(
-            x, y, (([], []), ([], [])), semiring=LOG_SUM_EXP
+        lambda x, y: _semiring_dot_general(
+            x, y, (([], []), ([], [])), combine_fn=jnp.add, reduce_fn=jnp.sum
         )
     )(jnp.ones((2,)), jnp.ones((3,)))
     prims = [eqn.primitive.name for eqn in jaxpr.jaxpr.eqns]
@@ -199,20 +206,22 @@ class TestDotGeneral(unittest.TestCase):
 class TestEinsumEngines(unittest.TestCase):
 
   def test_semirings_are_hashable(self):
-    self.assertEqual(len({STANDARD, LOG_SUM_EXP, MAX_PLUS}), 3)
+    self.assertEqual(
+        len({Semiring.STANDARD, Semiring.LOG_SUM_EXP, Semiring.MAX_PLUS}), 3
+    )
 
   @parameterized.expand(_FORMULAS)
   def test_direct_matches_jnp_einsum_and_exp_log(self, _name, formula, sizes):
     operands = _make_operands(formula, sizes, seed=7)
     np.testing.assert_allclose(
-        direct_einsum(formula, *operands),
+        _direct_einsum(formula, *operands),
         jnp.einsum(formula, *operands),
         rtol=1e-5,
         atol=1e-5,
     )
     exp_operands = [jnp.exp(x) for x in operands]
     np.testing.assert_allclose(
-        direct_einsum(formula, *operands, semiring=LOG_SUM_EXP),
+        _direct_einsum(formula, *operands, semiring=Semiring.LOG_SUM_EXP),
         jnp.log(jnp.einsum(formula, *exp_operands)),
         rtol=1e-5,
         atol=1e-5,
@@ -227,9 +236,9 @@ class TestEinsumEngines(unittest.TestCase):
   def test_engine_matches_direct_across_formulas(
       self, _name, engine, formula, sizes
   ):
-    operands = _make_operands(formula, sizes, LOG_SUM_EXP, seed=1)
-    actual = _run(engine, formula, operands, LOG_SUM_EXP)
-    expected = _run(direct_einsum, formula, operands, LOG_SUM_EXP)
+    operands = _make_operands(formula, sizes, Semiring.LOG_SUM_EXP, seed=1)
+    actual = _run(engine, formula, operands, Semiring.LOG_SUM_EXP)
+    expected = _run(_direct_einsum, formula, operands, Semiring.LOG_SUM_EXP)
     np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-5)
 
   @parameterized.expand([
@@ -244,7 +253,7 @@ class TestEinsumEngines(unittest.TestCase):
   ):
     operands = _make_operands(formula, sizes, semiring, seed=2)
     actual = _run(engine, formula, operands, semiring)
-    expected = _run(direct_einsum, formula, operands, semiring)
+    expected = _run(_direct_einsum, formula, operands, semiring)
     np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-5)
 
   @parameterized.expand(
@@ -255,7 +264,7 @@ class TestEinsumEngines(unittest.TestCase):
           )
       ]
       + [
-          (f"{e_name}_logsumexp", engine, LOG_SUM_EXP)
+          (f"{e_name}_logsumexp", engine, Semiring.LOG_SUM_EXP)
           for e_name, engine in _BALANCED_ENGINES
       ]
   )
@@ -264,16 +273,18 @@ class TestEinsumEngines(unittest.TestCase):
     b = jnp.array([[-jnp.inf, 2.0], [3.0, -jnp.inf], [-jnp.inf, 4.0]])
     c = jnp.array([0.5, -jnp.inf])
     actual = _run(engine, "ij,jk,k->ik", (a, b, c), semiring)
-    expected = _run(direct_einsum, "ij,jk,k->ik", (a, b, c), semiring)
+    expected = _run(_direct_einsum, "ij,jk,k->ik", (a, b, c), semiring)
     np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-5)
 
   @parameterized.expand(_ALL_LOG_SUM_EXP_ENGINES)
   def test_neg_inf_grad_is_finite(self, _name, engine):
     a = jnp.array([[0.0, -jnp.inf, 1.0], [2.0, -jnp.inf, 0.5]])
     b = jnp.array([[1.0, 2.0], [3.0, -jnp.inf], [0.5, 4.0]])
-    loss = lambda x, y: jnp.sum(engine("ij,jk->ik", x, y, semiring=LOG_SUM_EXP))
+    loss = lambda x, y: jnp.sum(
+        engine("ij,jk->ik", x, y, semiring=Semiring.LOG_SUM_EXP)
+    )
     ref_loss = lambda x, y: jnp.sum(
-        direct_einsum("ij,jk->ik", x, y, semiring=LOG_SUM_EXP)
+        _direct_einsum("ij,jk->ik", x, y, semiring=Semiring.LOG_SUM_EXP)
     )
     ga, gb = jax.jit(jax.grad(loss, argnums=(0, 1)))(a, b)
     ref_ga, ref_gb = jax.jit(jax.grad(ref_loss, argnums=(0, 1)))(a, b)
@@ -285,12 +296,18 @@ class TestEinsumEngines(unittest.TestCase):
   @parameterized.expand(_ALL_LOG_SUM_EXP_ENGINES)
   def test_jit_and_vmap(self, _name, engine):
     fn = jax.jit(
-        jax.vmap(lambda x, y: engine("ij,jk->ik", x, y, semiring=LOG_SUM_EXP))
+        jax.vmap(
+            lambda x, y: engine(
+                "ij,jk->ik", x, y, semiring=Semiring.LOG_SUM_EXP
+            )
+        )
     )
     x = jnp.array([[[1.0, 2.0], [3.0, 4.0]]])
     y = jnp.array([[[5.0, 6.0], [7.0, 8.0]]])
     expected = jax.vmap(
-        lambda a, b: direct_einsum("ij,jk->ik", a, b, semiring=LOG_SUM_EXP)
+        lambda a, b: _direct_einsum(
+            "ij,jk->ik", a, b, semiring=Semiring.LOG_SUM_EXP
+        )
     )(x, y)
     np.testing.assert_allclose(fn(x, y), expected, rtol=1e-5, atol=1e-5)
 
@@ -301,13 +318,13 @@ class TestEinsumEngines(unittest.TestCase):
     a = jnp.array([[0.0, -span], [-span, 0.0]])
     b = jnp.array([[-span, 0.0], [0.0, -span]])
     np.testing.assert_allclose(
-        einsum("ij,jk->ik", a, b, semiring=LOG_SUM_EXP, balanced=True),
-        direct_einsum("ij,jk->ik", a, b, semiring=LOG_SUM_EXP),
+        einsum("ij,jk->ik", a, b, semiring=Semiring.LOG_SUM_EXP, balanced=True),
+        _direct_einsum("ij,jk->ik", a, b, semiring=Semiring.LOG_SUM_EXP),
         rtol=1e-5,
         atol=1e-5,
     )
     with self.assertRaises(ValueError):
-      einsum("ij,jk->ik", a, b, semiring=MAX_PLUS, balanced=True)
+      einsum("ij,jk->ik", a, b, semiring=Semiring.MAX_PLUS, balanced=True)
 
 
 class TestPlanSequentialAxesAndValidation(unittest.TestCase):
@@ -317,22 +334,22 @@ class TestPlanSequentialAxesAndValidation(unittest.TestCase):
     # under budget 100, the planner peels smaller axis 'c' (8) over 'd' (16).
     k4_formula = "ab,ac,ad,bc,bd,cd->cd"
     k4_shapes = [(2, 4), (2, 8), (2, 16), (4, 8), (4, 16), (8, 16)]
-    self.assertEqual(plan_sequential_axes(k4_formula, k4_shapes, 200), "")
-    self.assertEqual(plan_sequential_axes(k4_formula, k4_shapes, 100), "c")
+    self.assertEqual(_plan_sequential_axes(k4_formula, k4_shapes, 200), "")
+    self.assertEqual(_plan_sequential_axes(k4_formula, k4_shapes, 100), "c")
 
   def test_large_shapes_zero_alloc(self):
     shapes = [(1000, 1000, 1000)] * 4
-    peeled = plan_sequential_axes("abc,bcd,cde,ade->ae", shapes, 10**6)
+    peeled = _plan_sequential_axes("abc,bcd,cde,ade->ae", shapes, 10**6)
     self.assertEqual(peeled, "abc")
 
   def test_invalid_formula_raises(self):
     x = jnp.ones((2, 2))
     with self.assertRaises(ValueError):
-      direct_einsum("ab,bc", x, x)
+      _direct_einsum("ab,bc", x, x)
     with self.assertRaises(ValueError):
-      direct_einsum("ab,bc->ac", x)
+      _direct_einsum("ab,bc->ac", x)
     with self.assertRaises(ValueError):
-      direct_einsum("->")
+      _direct_einsum("->")
 
   def test_sharded_mesh_fallback_and_validation(self):
     if jax.device_count() == 4:
@@ -343,7 +360,7 @@ class TestPlanSequentialAxesAndValidation(unittest.TestCase):
         "ab,bc,cd->ad", {"a": 3, "b": 4, "c": 5, "d": 3}, _MIN_MAX, seed=3
     )
     sharded_fn = functools.partial(einsum, sharded=True)
-    expected = _run(direct_einsum, "ab,bc,cd->ad", operands, _MIN_MAX)
+    expected = _run(_direct_einsum, "ab,bc,cd->ad", operands, _MIN_MAX)
     np.testing.assert_allclose(
         _run(sharded_fn, "ab,bc,cd->ad", operands, _MIN_MAX), expected
     )

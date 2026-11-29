@@ -27,7 +27,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax.typing import ArrayLike
 
-from . import einsum, marginal_loss, marginal_oracles
+from . import marginal_loss, marginal_oracles
 
 # pylint: disable=unused-import
 from ._api import (
@@ -41,6 +41,7 @@ from .clique_utils import Clique
 from .clique_vector import CliqueVector
 from .constraint import Constraint
 from .domain import Domain
+from .einsum import Semiring
 from .factor import Factor
 from .marginal_loss import DatavectorQuery, LinearMeasurement, MarginalLossFn
 from .markov_random_field import MarkovRandomField
@@ -186,7 +187,7 @@ def primal_dual_gap(
   )
   grad = jax.grad(loss_fn)(marginals)
   max_marginals = oracle(
-      -grad, total, constraints=constraints, semiring=einsum.MAX_PLUS
+      -grad, total, constraints=constraints, semiring=Semiring.MAX_PLUS
   )
   gap = jnp.asarray(grad.dot(marginals)) + max_marginals.max()
   scale = total * jnp.sqrt(loss_fn.lipschitz * marginals.size())

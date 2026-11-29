@@ -37,6 +37,7 @@ from .clique_utils import Clique, clique_mapping, maximal_subset
 from .clique_vector import CliqueVector
 from .constraint import Constraint
 from .domain import Attribute, Domain
+from .einsum import Semiring
 from .factor import Factor
 
 _EINSUM_LETTERS = list(string.ascii_lowercase) + list(string.ascii_uppercase)
@@ -67,7 +68,7 @@ class MarginalOracle(Protocol):
       total: jax.Array | float | None = 1.0,
       *,
       constraints: Sequence[Constraint] = (),
-      semiring: einsum.Semiring = einsum.LOG_SUM_EXP,
+      semiring: Semiring = Semiring.LOG_SUM_EXP,
   ) -> CliqueVector:
     """Compute marginals from potentials.
 
@@ -78,8 +79,8 @@ class MarginalOracle(Protocol):
         constraints: Structural constraints. Oracles that support
             constraints fold them into the potentials or handle
             them natively; unsupported oracles raise ValueError.
-        semiring: Log-space semiring, either ``einsum.LOG_SUM_EXP`` (default)
-            for standard marginal inference or ``einsum.MAX_PLUS`` for
+        semiring: Log-space semiring, either ``Semiring.LOG_SUM_EXP`` (default)
+            for standard marginal inference or ``Semiring.MAX_PLUS`` for
             max-marginals in log space (scaled by ``total``).
 
     Returns:
@@ -125,7 +126,7 @@ def einsum_semistable(
     dom: Domain,
     einsum_fn: Callable = jnp.einsum,
     *,
-    semiring: einsum.Semiring = einsum.LOG_SUM_EXP,
+    semiring: Semiring = Semiring.LOG_SUM_EXP,
 ) -> Factor:
   """Compute the log-space sum-product via the exp-normalize trick.
 
@@ -138,13 +139,13 @@ def einsum_semistable(
       log_factors: Factors in log space.
       dom: Target domain for the output.
       einsum_fn: Einsum implementation to use (default: ``jnp.einsum``).
-      semiring: Must be ``einsum.LOG_SUM_EXP``.
+      semiring: Must be ``Semiring.LOG_SUM_EXP``.
 
   Returns:
       A Factor over *dom* containing the result in log space.
   """
-  if semiring != einsum.LOG_SUM_EXP:
-    raise ValueError("einsum_semistable only supports LOG_SUM_EXP.")
+  if semiring != Semiring.LOG_SUM_EXP:
+    raise ValueError("einsum_semistable only supports Semiring.LOG_SUM_EXP.")
   maxes = [
       f.max(f.domain.marginalize(dom.attributes).attributes)
       for f in log_factors
@@ -156,7 +157,7 @@ def einsum_semistable(
 def einsum_materialized(
     log_factors: list[Factor],
     dom: Domain,
-    semiring: einsum.Semiring = einsum.LOG_SUM_EXP,
+    semiring: Semiring = Semiring.LOG_SUM_EXP,
 ) -> Factor:
   """Compute the log-space sum-product by materializing the combined factor.
 
@@ -169,7 +170,7 @@ def einsum_materialized(
   Args:
       log_factors: Factors in log space.
       dom: Target domain for the output.
-      semiring: Log-space semiring (default: ``einsum.LOG_SUM_EXP``).
+      semiring: Log-space semiring (default: ``Semiring.LOG_SUM_EXP``).
 
   Returns:
       A Factor over *dom* in log space.
@@ -181,7 +182,7 @@ def einsum_materialized(
 def einsum_fused(
     log_factors: list[Factor],
     dom: Domain,
-    semiring: einsum.Semiring = einsum.LOG_SUM_EXP,
+    semiring: Semiring = Semiring.LOG_SUM_EXP,
     *,
     max_intermediate_gb: float | None = 1.0,
     balanced: bool = False,
@@ -196,10 +197,10 @@ def einsum_fused(
   Args:
       log_factors: Factors in log space.
       dom: Target domain for the output.
-      semiring: Log-space semiring (default: ``einsum.LOG_SUM_EXP``).
+      semiring: Log-space semiring (default: ``Semiring.LOG_SUM_EXP``).
       max_intermediate_gb: Maximum GB per intermediate tensor, or ``None`` to
         disable sequential scanning (default: 1.0).
-      balanced: If True (``LOG_SUM_EXP`` only), accelerate matrix contractions
+      balanced: If True (``Semiring.LOG_SUM_EXP`` only), accelerate matrix contractions
         via balanced matmuls (fast, ``-inf``-safe, bounded-span fast path).
 
   Returns:
@@ -258,7 +259,7 @@ def _shard_mesh(merged: Domain, dom: Domain) -> jax.sharding.Mesh:
 def einsum_sharded(
     log_factors: list[Factor],
     dom: Domain,
-    semiring: einsum.Semiring = einsum.LOG_SUM_EXP,
+    semiring: Semiring = Semiring.LOG_SUM_EXP,
     *,
     contraction: Callable = einsum_materialized,
 ) -> Factor:
@@ -271,7 +272,7 @@ def einsum_sharded(
   Args:
       log_factors: Factors in log space.
       dom: Target domain for the output.
-      semiring: Log-space semiring (default: ``einsum.LOG_SUM_EXP``).
+      semiring: Log-space semiring (default: ``Semiring.LOG_SUM_EXP``).
       contraction: Per-device contraction function (default:
         ``einsum_materialized``).
 
@@ -311,9 +312,9 @@ def einsum_sharded(
     out_dom = local_dom.project(dom.attributes)
     val = contraction(local, out_dom, semiring=semiring).values
     if elim:
-      if semiring == einsum.MAX_PLUS:
+      if semiring == Semiring.MAX_PLUS:
         val = jax.lax.pmax(val, elim)
-      elif semiring == einsum.LOG_SUM_EXP:
+      elif semiring == Semiring.LOG_SUM_EXP:
         m = jax.lax.pmax(jax.lax.stop_gradient(val), elim)
         shift = jnp.where(jnp.isneginf(m), 0.0, m)
         val = m + jnp.log(jax.lax.psum(jnp.exp(val - shift), elim))
@@ -359,7 +360,7 @@ def _finalize_beliefs(
     beliefs: CliqueVector | Factor,
     cliques: Sequence[Clique],
     total: jax.Array | float | None,
-    semiring: einsum.Semiring = einsum.LOG_SUM_EXP,
+    semiring: Semiring = Semiring.LOG_SUM_EXP,
 ) -> CliqueVector:
   # Project maximal-clique beliefs onto the target cliques and convert from
   # log space to the requested marginal or max-marginal scale.
@@ -369,9 +370,9 @@ def _finalize_beliefs(
   beliefs = CliqueVector(beliefs.domain, cliques, tables)
   if total is None:
     return beliefs
-  if semiring == einsum.MAX_PLUS:
+  if semiring == Semiring.MAX_PLUS:
     return beliefs * total
-  if semiring == einsum.LOG_SUM_EXP:
+  if semiring == Semiring.LOG_SUM_EXP:
     return beliefs.normalize(total, log=True).exp()
   raise ValueError(f"Unsupported semiring for normalized beliefs: {semiring}.")
 
@@ -384,7 +385,7 @@ def message_passing_hugin(
     *,
     constraints: Sequence[Constraint] = (),
     return_messages: bool = False,
-    semiring: einsum.Semiring = einsum.LOG_SUM_EXP,
+    semiring: Semiring = Semiring.LOG_SUM_EXP,
 ) -> CliqueVector | tuple[CliqueVector, dict]:
   """HUGIN message passing with belief subtraction.
 
@@ -400,7 +401,7 @@ def message_passing_hugin(
       return_messages: If True, return ``(marginals, messages)`` where
           *messages* is a dict mapping ``(clique_i, clique_j)`` to the
           log-space message Factor sent from *i* to *j*.
-      semiring: Either ``einsum.LOG_SUM_EXP`` (default) or ``einsum.MAX_PLUS``.
+      semiring: Either ``Semiring.LOG_SUM_EXP`` (default) or ``Semiring.MAX_PLUS``.
   """
   if constraints:
     warnings.warn(
@@ -446,7 +447,7 @@ def message_passing_shafer_shenoy(
     *,
     constraints: Sequence[Constraint] = (),
     return_messages: bool = False,
-    semiring: einsum.Semiring = einsum.LOG_SUM_EXP,
+    semiring: Semiring = Semiring.LOG_SUM_EXP,
 ) -> CliqueVector | tuple[CliqueVector, dict]:
   """Shafer-Shenoy message passing with neighbor collection.
 
@@ -463,7 +464,7 @@ def message_passing_shafer_shenoy(
       return_messages: If True, return ``(marginals, messages)`` where
           *messages* is a dict mapping ``(clique_i, clique_j)`` to the
           log-space message Factor sent from *i* to *j*.
-      semiring: Either ``einsum.LOG_SUM_EXP`` (default) or ``einsum.MAX_PLUS``.
+      semiring: Either ``Semiring.LOG_SUM_EXP`` (default) or ``Semiring.MAX_PLUS``.
   """
   potentials, input_cliques = _fold_constraints(potentials, constraints)
   if len(potentials.cliques) == 0:
@@ -539,7 +540,7 @@ def message_passing_implicit(
     constraints: Sequence[Constraint] = (),
     contraction: Callable = einsum_materialized,
     return_messages: bool = False,
-    semiring: einsum.Semiring = einsum.LOG_SUM_EXP,
+    semiring: Semiring = Semiring.LOG_SUM_EXP,
 ) -> CliqueVector | tuple[CliqueVector, dict]:
   """Implicit-factor message passing using a contraction function.
 
@@ -560,7 +561,7 @@ def message_passing_implicit(
       return_messages: If True, return ``(marginals, messages)`` where
           *messages* is a dict mapping ``(clique_i, clique_j)`` to the
           log-space message Factor sent from *i* to *j*.
-      semiring: Either ``einsum.LOG_SUM_EXP`` (default) or ``einsum.MAX_PLUS``.
+      semiring: Either ``Semiring.LOG_SUM_EXP`` (default) or ``Semiring.MAX_PLUS``.
   """
   if constraints and contraction is einsum_semistable:
     raise ValueError(
@@ -598,7 +599,7 @@ def message_passing_implicit(
       if msg[0] == msg2[1] and msg[1] != msg2[0]:
         incoming_messages[msg].append(msg2)
 
-  if semiring != einsum.LOG_SUM_EXP:
+  if semiring != Semiring.LOG_SUM_EXP:
     contraction = functools.partial(contraction, semiring=semiring)
 
   messages = {}
@@ -627,7 +628,7 @@ def message_passing_implicit(
         beliefs[cl2] = contraction(inputs, domain.project(cl2))
 
   beliefs = CliqueVector(potentials.domain, input_cliques, beliefs)
-  if total is None and semiring == einsum.LOG_SUM_EXP:
+  if total is None and semiring == Semiring.LOG_SUM_EXP:
     beliefs = beliefs + math.log(potentials.domain.size() // domain.size())
   marginals = _finalize_beliefs(beliefs, input_cliques, total, semiring)
   return (marginals, messages) if return_messages else marginals
@@ -744,7 +745,7 @@ def brute_force_marginals(
     total: jax.Array | float | None = 1,
     *,
     constraints: Sequence[Constraint] = (),
-    semiring: einsum.Semiring = einsum.LOG_SUM_EXP,
+    semiring: Semiring = Semiring.LOG_SUM_EXP,
 ) -> CliqueVector:
   """Compute marginals from (log-space) potentials by materializing the full joint distribution.
 
@@ -753,7 +754,7 @@ def brute_force_marginals(
       total: Normalization constant.
       constraints: Structural constraints folded into potentials as
           ``-inf``/``0`` factors before inference.
-      semiring: Either ``einsum.LOG_SUM_EXP`` (default) or ``einsum.MAX_PLUS``.
+      semiring: Either ``Semiring.LOG_SUM_EXP`` (default) or ``Semiring.MAX_PLUS``.
   """
   potentials, input_cliques = _fold_constraints(potentials, constraints)
   if len(potentials.cliques) == 0:

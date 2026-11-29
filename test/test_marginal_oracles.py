@@ -11,10 +11,11 @@ import jax.numpy as jnp
 import numpy as np
 from parameterized import parameterized
 
-from mbi import einsum, marginal_oracles
+from mbi import marginal_oracles
 from mbi.clique_vector import CliqueVector
 from mbi.constraint import Constraint
 from mbi.domain import Domain
+from mbi.einsum import Semiring
 from mbi.extensions.message_passing import implicit as ext_implicit
 from mbi.extensions.message_passing import shafer_shenoy as ext_shafer_shenoy
 from mbi.factor import Factor
@@ -310,9 +311,9 @@ class TestMarginalOracles(unittest.TestCase):
   def test_max_reduction_matches_brute_force(self, oracle, cliques, total=10.0):
     """Max-marginal reduction matches brute-force max-marginals across cliques."""
     theta = CliqueVector.random(_DOMAIN, cliques)
-    mu1 = oracle(theta, total, semiring=einsum.MAX_PLUS)
+    mu1 = oracle(theta, total, semiring=Semiring.MAX_PLUS)
     mu2 = marginal_oracles.brute_force_marginals(
-        theta, total, semiring=einsum.MAX_PLUS
+        theta, total, semiring=Semiring.MAX_PLUS
     )
     self.assertEqual(mu1.domain, _DOMAIN)
     self.assertEqual(mu1.cliques, tuple(cliques))
@@ -327,7 +328,7 @@ class TestMarginalOracles(unittest.TestCase):
     theta = CliqueVector.random(_DOMAIN, [("a", "b"), ("b", "c")])
     with self.assertRaises(ValueError):
       message_passing_implicit(
-          theta, contraction=contraction, semiring=einsum.MAX_PLUS
+          theta, contraction=contraction, semiring=Semiring.MAX_PLUS
       )
 
   @parameterized.expand(
@@ -410,12 +411,12 @@ class TestMarginalOracles(unittest.TestCase):
     seen_domains = []
 
     def recording_contraction(
-        log_factors, target_dom, semiring=einsum.LOG_SUM_EXP
+        log_factors, target_dom, semiring=Semiring.LOG_SUM_EXP
     ):
       seen_domains.append([frozenset(f.domain.attributes) for f in log_factors])
       return einsum_fused(log_factors, target_dom, semiring=semiring)
 
-    for sr in (einsum.LOG_SUM_EXP, einsum.MAX_PLUS):
+    for sr in (Semiring.LOG_SUM_EXP, Semiring.MAX_PLUS):
       seen_domains.clear()
       actual = message_passing_implicit(
           theta, 10.0, contraction=recording_contraction, semiring=sr
@@ -645,7 +646,7 @@ class TestConstrainedOracles(unittest.TestCase):
     cliques = [("A", "B"), ("Ap", "C")]
     constraints = _CONSTRAINT_CONFIGS[0]
     theta = CliqueVector.random(_CDOMAIN, cliques)
-    mu = oracle(theta, 5.0, constraints=constraints, semiring=einsum.MAX_PLUS)
+    mu = oracle(theta, 5.0, constraints=constraints, semiring=Semiring.MAX_PLUS)
     folded_cliques = list(theta.cliques)
     arrays = dict(theta.tables)
     for c in constraints:
@@ -656,7 +657,7 @@ class TestConstrainedOracles(unittest.TestCase):
         folded_cliques.append(cl)
     folded = CliqueVector(theta.domain, folded_cliques, arrays)
     baseline = marginal_oracles.brute_force_marginals(
-        folded, 5.0, semiring=einsum.MAX_PLUS
+        folded, 5.0, semiring=Semiring.MAX_PLUS
     )
     for cl in cliques:
       np.testing.assert_allclose(
