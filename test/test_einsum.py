@@ -1,6 +1,10 @@
 import functools
 import itertools
+import os
 import unittest
+from unittest import mock
+
+os.environ.setdefault("XLA_FLAGS", "--xla_force_host_platform_device_count=4")
 
 import jax
 import jax.numpy as jnp
@@ -9,6 +13,7 @@ from mbi.einsum import (
     MAX_PLUS,
     STANDARD,
     Semiring,
+    _shard_mesh,
     direct_einsum,
     dot_general,
     einsum,
@@ -37,15 +42,16 @@ _LOG_SEMIRINGS = [
 ]
 
 
-def _scan_planned(formula, *operands, semiring=STANDARD, budget=16, inner=None):
+def _scan_planned(
+    formula, *operands, semiring=STANDARD, budget=16, inner=einsum
+):
   axes = plan_sequential_axes(formula, [x.shape for x in operands], budget)
-  einsum_fn = functools.partial(inner, semiring=semiring) if inner else None
   return scan_einsum(
       formula,
       *operands,
       sequential=axes,
       semiring=semiring,
-      einsum_fn=einsum_fn,
+      einsum_fn=inner,
   )
 
 
@@ -54,6 +60,10 @@ def _scan_all_axes(formula, *operands, semiring=STANDARD):
   # Reverse order puts late output axes first, covering moveaxis pos >= 2.
   axes = "".join(dict.fromkeys(reversed(in_part.replace(",", "") + out_part)))
   return scan_einsum(formula, *operands, sequential=axes, semiring=semiring)
+
+
+def _run(engine, formula, operands, semiring):
+  return jax.jit(lambda *xs: engine(formula, *xs, semiring=semiring))(*operands)
 
 
 _ENGINES = [
@@ -67,12 +77,21 @@ _ENGINES = [
         functools.partial(_scan_planned, inner=direct_einsum),
     ),
     ("scan_all", _scan_all_axes),
+    ("einsum_sharded", functools.partial(einsum, sharded=True)),
+    (
+        "einsum_sharded_budget",
+        functools.partial(einsum, sharded=True, max_intermediate_gb=64e-9),
+    ),
 ]
 _BALANCED_ENGINES = [
     ("einsum_balanced", functools.partial(einsum, balanced=True)),
     (
         "einsum_balanced_budget",
         functools.partial(einsum, balanced=True, max_intermediate_gb=64e-9),
+    ),
+    (
+        "einsum_sharded_balanced",
+        functools.partial(einsum, sharded=True, balanced=True),
     ),
 ]
 _LOG_SUM_EXP_ENGINES = _ENGINES + _BALANCED_ENGINES
@@ -209,8 +228,8 @@ class TestEinsumEngines(unittest.TestCase):
       self, _name, engine, formula, sizes
   ):
     operands = _make_operands(formula, sizes, LOG_SUM_EXP, seed=1)
-    actual = engine(formula, *operands, semiring=LOG_SUM_EXP)
-    expected = direct_einsum(formula, *operands, semiring=LOG_SUM_EXP)
+    actual = _run(engine, formula, operands, LOG_SUM_EXP)
+    expected = _run(direct_einsum, formula, operands, LOG_SUM_EXP)
     np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-5)
 
   @parameterized.expand([
@@ -224,8 +243,8 @@ class TestEinsumEngines(unittest.TestCase):
       self, _name, engine, formula, sizes, semiring
   ):
     operands = _make_operands(formula, sizes, semiring, seed=2)
-    actual = engine(formula, *operands, semiring=semiring)
-    expected = direct_einsum(formula, *operands, semiring=semiring)
+    actual = _run(engine, formula, operands, semiring)
+    expected = _run(direct_einsum, formula, operands, semiring)
     np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-5)
 
   @parameterized.expand(
@@ -244,8 +263,8 @@ class TestEinsumEngines(unittest.TestCase):
     a = jnp.array([[0.0, -jnp.inf, 1.0], [-jnp.inf, -jnp.inf, -jnp.inf]])
     b = jnp.array([[-jnp.inf, 2.0], [3.0, -jnp.inf], [-jnp.inf, 4.0]])
     c = jnp.array([0.5, -jnp.inf])
-    actual = engine("ij,jk,k->ik", a, b, c, semiring=semiring)
-    expected = direct_einsum("ij,jk,k->ik", a, b, c, semiring=semiring)
+    actual = _run(engine, "ij,jk,k->ik", (a, b, c), semiring)
+    expected = _run(direct_einsum, "ij,jk,k->ik", (a, b, c), semiring)
     np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-5)
 
   @parameterized.expand(_ALL_LOG_SUM_EXP_ENGINES)
@@ -256,8 +275,8 @@ class TestEinsumEngines(unittest.TestCase):
     ref_loss = lambda x, y: jnp.sum(
         direct_einsum("ij,jk->ik", x, y, semiring=LOG_SUM_EXP)
     )
-    ga, gb = jax.grad(loss, argnums=(0, 1))(a, b)
-    ref_ga, ref_gb = jax.grad(ref_loss, argnums=(0, 1))(a, b)
+    ga, gb = jax.jit(jax.grad(loss, argnums=(0, 1)))(a, b)
+    ref_ga, ref_gb = jax.jit(jax.grad(ref_loss, argnums=(0, 1)))(a, b)
     np.testing.assert_allclose(ga, ref_ga, rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(gb, ref_gb, rtol=1e-5, atol=1e-5)
     self.assertTrue(bool(jnp.all(jnp.isfinite(ga))))
@@ -314,6 +333,36 @@ class TestPlanSequentialAxesAndValidation(unittest.TestCase):
       direct_einsum("ab,bc->ac", x)
     with self.assertRaises(ValueError):
       direct_einsum("->")
+
+  def test_sharded_mesh_fallback_and_validation(self):
+    if jax.device_count() == 4:
+      mesh = _shard_mesh({"a": 6, "b": 4, "c": 10}, "c")
+      self.assertEqual(dict(mesh.shape), {"a": 2, "b": 2})
+
+    operands = _make_operands(
+        "ab,bc,cd->ad", {"a": 3, "b": 4, "c": 5, "d": 3}, _MIN_MAX, seed=3
+    )
+    sharded_fn = functools.partial(einsum, sharded=True)
+    expected = _run(direct_einsum, "ab,bc,cd->ad", operands, _MIN_MAX)
+    np.testing.assert_allclose(
+        _run(sharded_fn, "ab,bc,cd->ad", operands, _MIN_MAX), expected
+    )
+    with mock.patch.object(jax, "device_count", return_value=1):
+      np.testing.assert_allclose(
+          _run(sharded_fn, "ab,bc,cd->ad", operands, _MIN_MAX), expected
+      )
+
+    custom = Semiring(
+        combine=jnp.add, reduce=jnp.sum, add=lambda x, y: x + y, zero=0.0
+    )
+    with self.assertRaises(ValueError):
+      einsum(
+          "ij,jk->ik",
+          jnp.ones((2, 2)),
+          jnp.ones((2, 2)),
+          semiring=custom,
+          sharded=True,
+      )
 
 
 if __name__ == "__main__":

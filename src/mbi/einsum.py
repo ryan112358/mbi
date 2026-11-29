@@ -34,10 +34,30 @@ class Semiring:
   zero: float
 
 
+def _safe_logsumexp(a: jax.Array, axis: int | Sequence[int]) -> jax.Array:
+  """Computes logsumexp while keeping gradients finite on all -inf slices."""
+  # Double-where keeps backward gradients finite (0) when an entire slice is
+  # -inf, e.g. from constraints or sharding an eliminated axis across devices.
+  axes = (axis,) if isinstance(axis, int) else tuple(axis)
+  all_neg_inf = jnp.isneginf(jnp.max(a, axis=axes, keepdims=True))
+  lse = jax.scipy.special.logsumexp(jnp.where(all_neg_inf, 0.0, a), axis=axes)
+  return jnp.where(jnp.squeeze(all_neg_inf, axis=axes), -jnp.inf, lse)
+
+
+def _p_logsumexp(val: jax.Array, axes: tuple[str, ...]) -> jax.Array:
+  """Computes a cross-device logsumexp with finite gradients on -inf slices."""
+  m = jax.lax.pmax(jax.lax.stop_gradient(val), axes)
+  all_neg_inf = jnp.isneginf(m)
+  shift = jnp.where(all_neg_inf, 0.0, m)
+  s = jax.lax.psum(jnp.exp(val - shift), axes)
+  safe_s = jnp.where(all_neg_inf, 1.0, s)
+  return jnp.where(all_neg_inf, -jnp.inf, m + jnp.log(safe_s))
+
+
 STANDARD = Semiring(combine=jnp.multiply, reduce=jnp.sum, add=jnp.add, zero=0.0)
 LOG_SUM_EXP = Semiring(
     combine=jnp.add,
-    reduce=jax.scipy.special.logsumexp,
+    reduce=_safe_logsumexp,
     add=jnp.logaddexp,
     zero=-jnp.inf,
 )
@@ -217,7 +237,10 @@ def _balanced_logsumexp_dot_general(
       precision=precision,
       preferred_element_type=preferred_element_type,
   )
-  return (jnp.log(prod) + sa + sb - 2.0 * bias).reshape(out_shape)
+  # Double-where keeps backward gradients finite when an entire slice is -inf.
+  zero = prod == 0.0
+  safe_log = jnp.where(zero, -jnp.inf, jnp.log(jnp.where(zero, 1.0, prod)))
+  return (safe_log + sa + sb - 2.0 * bias).reshape(out_shape)
 
 
 def einsum(
@@ -228,6 +251,7 @@ def einsum(
     precision: jax.lax.PrecisionLike = None,
     max_intermediate_gb: float | None = None,
     balanced: bool = False,
+    sharded: bool = False,
 ) -> jax.Array:
   """Computes a generalized einsum over the given semiring.
 
@@ -241,6 +265,7 @@ def einsum(
       automatically scans over axes via ``plan_sequential_axes`` as needed.
     balanced: If True (``LOG_SUM_EXP`` only), accelerate matrix contractions
       via balanced matmuls (fast, ``-inf``-safe, up to ~1,400 nats in float64).
+    sharded: If True, shard axes across all JAX devices via ``jax.shard_map``.
 
   Returns:
     Result of the einsum contraction.
@@ -250,6 +275,18 @@ def einsum(
       raise ValueError("balanced=True only supports LOG_SUM_EXP.")
     dtype = jnp.result_type(*operands, jnp.float32)
     operands = tuple(jnp.asarray(x, dtype=dtype) for x in operands)
+
+  if sharded:
+    inner = functools.partial(
+        einsum,
+        optimize=optimize,
+        precision=precision,
+        max_intermediate_gb=max_intermediate_gb,
+        balanced=balanced,
+    )
+    return _sharded_einsum(
+        subscripts, *operands, semiring=semiring, einsum_fn=inner
+    )
 
   if max_intermediate_gb is not None:
     itemsize = jnp.result_type(*operands).itemsize
@@ -261,7 +298,6 @@ def einsum(
     )
     inner = functools.partial(
         einsum,
-        semiring=semiring,
         optimize=optimize,
         precision=precision,
         balanced=balanced,
@@ -358,7 +394,7 @@ def scan_einsum(
     *arrays: jax.typing.ArrayLike,
     sequential: str = "",
     semiring: Semiring = STANDARD,
-    einsum_fn: Callable[..., jax.Array] | None = None,
+    einsum_fn: Callable[..., jax.Array] = einsum,
     **kwargs,
 ) -> jax.Array:
   """Executes an einsum sequentially across specified axes to bound memory.
@@ -368,18 +404,17 @@ def scan_einsum(
     *arrays: Input arrays to contract.
     sequential: Axis labels to loop over sequentially via ``lax.map`` /
       ``lax.scan``.
-    semiring: Semiring used for accumulation and the default inner einsum.
-    einsum_fn: Inner contraction callable (defaults to ``einsum`` with
-      ``semiring``).
+    semiring: Semiring forwarded to ``einsum_fn`` and used for accumulation.
+    einsum_fn: Inner contraction callable accepting ``semiring=`` (default:
+      ``einsum``).
     **kwargs: Extra keyword arguments forwarded to ``einsum_fn``.
 
   Returns:
     The contracted array.
   """
-  inner_fn = einsum_fn or functools.partial(einsum, semiring=semiring)
   arrs = tuple(jnp.asarray(a) for a in arrays)
   if not sequential:
-    return inner_fn(formula, *arrs, **kwargs)
+    return einsum_fn(formula, *arrs, semiring=semiring, **kwargs)
 
   ax = sequential[0]
   if ax not in formula:
@@ -400,7 +435,7 @@ def scan_einsum(
         *new_arrays,
         sequential=sequential[1:],
         semiring=semiring,
-        einsum_fn=inner_fn,
+        einsum_fn=einsum_fn,
         **kwargs,
     )
 
@@ -414,6 +449,96 @@ def scan_einsum(
   return jax.lax.scan(
       lambda carry, i: (semiring.add(carry, small_einsum(i)), ()), init, loop
   )[0]
+
+
+def _shard_mesh(sizes: dict[str, int], out_axes: str) -> jax.sharding.Mesh:
+  """Builds a device mesh assigning prime factors of device count to axes."""
+  # Prefer eliminated axes (psum/pmax over all_gather), minimal padding growth,
+  # and larger chunks.
+  axes = {a: 1 for a in sizes}
+  n, d = jax.device_count(), 2
+
+  def _key(a: str) -> tuple[bool, bool, float, int]:
+    cur = math.ceil(sizes[a] / axes[a])
+    ratio = math.ceil(sizes[a] / (axes[a] * d)) / cur
+    return (ratio == 1, a in out_axes, ratio, -cur)
+
+  while n > 1:
+    while n % d == 0:
+      axes[min(sizes, key=_key)] *= d
+      n //= d
+    d += 1
+  axes = {a: k for a, k in axes.items() if k > 1}
+  devices = np.array(jax.devices()).reshape(tuple(axes.values()))
+  return jax.sharding.Mesh(devices, tuple(axes))
+
+
+_COLLECTIVES: dict[
+    Callable[[jax.Array, jax.Array], jax.Array], Callable[..., jax.Array]
+] = {
+    jnp.add: jax.lax.psum,
+    jnp.maximum: jax.lax.pmax,
+    jnp.minimum: jax.lax.pmin,
+    jnp.logaddexp: _p_logsumexp,
+}
+
+
+def _sharded_einsum(
+    formula: str,
+    *arrays: jax.typing.ArrayLike,
+    semiring: Semiring = STANDARD,
+    einsum_fn: Callable[..., jax.Array] = einsum,
+    **kwargs,
+) -> jax.Array:
+  """Executes an einsum sharded across all JAX devices via jax.shard_map."""
+  collective = _COLLECTIVES.get(semiring.add)
+  if collective is None:
+    raise ValueError(f"sharded=True does not support {semiring}.")
+  arrs = tuple(jnp.asarray(a) for a in arrays)
+  in_terms, out_axes, sizes = _parse_formula(formula, [a.shape for a in arrs])
+  if jax.device_count() == 1 or not sizes:
+    return einsum_fn(formula, *arrs, semiring=semiring, **kwargs)
+
+  mesh = _shard_mesh(sizes, out_axes)
+  chunks = {a: math.ceil(sizes[a] / d) for a, d in mesh.shape.items()}
+  elim = tuple(a for a in mesh.axis_names if a not in out_axes)
+  kept = [a for a in mesh.axis_names if a in out_axes]
+
+  def _slice(arr: jax.Array, term: str) -> jax.Array:
+    # Right-pad each sharded axis with semiring.zero so its length is a
+    # multiple of the mesh dimension, then extract this device's contiguous
+    # chunk along that axis using axis_index.
+    for i, a in enumerate(term):
+      if a in mesh.shape:
+        pad = mesh.shape[a] * chunks[a] - sizes[a]
+        if pad:
+          widths = [(0, pad if j == i else 0) for j in range(arr.ndim)]
+          arr = jnp.pad(arr, widths, constant_values=semiring.zero)
+        start = jax.lax.axis_index(a) * chunks[a]
+        arr = jax.lax.dynamic_slice_in_dim(arr, start, chunks[a], axis=i)
+    return arr
+
+  def _kernel(xs: tuple[jax.Array, ...]) -> jax.Array:
+    # Each device slices its local shard, runs einsum_fn locally, reduces
+    # eliminated sharded axes across devices, and all-gathers/trims kept axes.
+    local = [_slice(x, term) for x, term in zip(xs, in_terms)]
+    val = einsum_fn(formula, *local, semiring=semiring, **kwargs)
+    if elim:
+      val = collective(val, elim)
+    for a in kept:
+      axis = out_axes.index(a)
+      val = jax.lax.all_gather(val, a, axis=axis, tiled=True)
+      val = jax.lax.slice_in_dim(val, 0, sizes[a], axis=axis)
+    return val
+
+  sharded_kernel = jax.shard_map(
+      _kernel,
+      mesh=mesh,
+      in_specs=jax.P(),
+      out_specs=jax.P(),
+      check_vma=False,
+  )
+  return sharded_kernel(arrs)
 
 
 def direct_einsum(
