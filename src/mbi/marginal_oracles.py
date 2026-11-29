@@ -33,7 +33,7 @@ import numpy as np
 
 from . import einsum, junction_tree
 from ._future import RobustFuture
-from .clique_utils import Clique, clique_mapping
+from .clique_utils import Clique, clique_mapping, maximal_subset
 from .clique_vector import CliqueVector
 from .constraint import Constraint
 from .domain import Attribute, Domain
@@ -500,6 +500,30 @@ def message_passing_shafer_shenoy(
   return (marginals, messages) if return_messages else marginals
 
 
+def _merge_subset_factors(
+    factors: Sequence[Factor], domain: Domain
+) -> list[Factor]:
+  # Collapse duplicate and strict-subset log-factors onto their maximal
+  # domains so contractions see fewer operands without enlarging any table.
+  if len(factors) <= 1:
+    return list(factors)
+  by_attrs: dict[frozenset[Attribute], Factor] = {}
+  for f in factors:
+    key = frozenset(f.domain.attributes)
+    by_attrs[key] = by_attrs[key] + f if key in by_attrs else f
+  unique = list(by_attrs.values())
+  cliques = [f.domain.attributes for f in unique]
+  maximal = maximal_subset(cliques)
+  if len(maximal) == len(unique):
+    return unique
+  mapping = clique_mapping(maximal, cliques, domain=domain)
+  merged: dict[Clique, Factor] = {}
+  for f in sorted(unique, key=lambda f: len(f.domain), reverse=True):
+    target = mapping[f.domain.attributes]
+    merged[target] = merged[target] + f if target in merged else f
+  return list(merged.values())
+
+
 @jax.jit(
     static_argnames=["jtree", "contraction", "return_messages", "semiring"]
 )
@@ -561,6 +585,9 @@ def message_passing_implicit(
     potential_mapping[mapping[cl]].append(potentials[cl])
     inverse_mapping[mapping[cl]].append(cl)
 
+  for cl in maximal_cliques:
+    potential_mapping[cl] = _merge_subset_factors(potential_mapping[cl], domain)
+
   for i, msg in enumerate(message_order):
     for j in range(i):
       msg2 = message_order[j]
@@ -575,7 +602,7 @@ def message_passing_implicit(
     shared = domain.project([a for a in i if a in j])
     input_potentials = potential_mapping[i]
     input_messages = [messages[key] for key in incoming_messages[(i, j)]]
-    inputs = input_potentials + input_messages
+    inputs = _merge_subset_factors(input_potentials + input_messages, domain)
 
     for attr in shared.attributes:
       if not any(attr in input.domain.attributes for input in inputs):
@@ -590,7 +617,7 @@ def message_passing_implicit(
   for cl in maximal_cliques:
     input_potentials = potential_mapping[cl]
     input_messages = [val for key, val in messages.items() if key[1] == cl]
-    inputs = input_potentials + input_messages
+    inputs = _merge_subset_factors(input_potentials + input_messages, domain)
     for cl2 in inverse_mapping[cl]:
       if cl2 in input_cliques:
         beliefs[cl2] = contraction(inputs, domain.project(cl2))
