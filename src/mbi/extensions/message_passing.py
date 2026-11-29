@@ -19,7 +19,8 @@ Usage::
 from __future__ import annotations
 
 import collections
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
+import functools
 
 
 import jax
@@ -490,14 +491,18 @@ def shafer_shenoy(
 # ---------------------------------------------------------------------------
 
 
-@jax.jit(static_argnames=['jtree', 'contraction'])
+@jax.jit(
+    static_argnames=['jtree', 'max_intermediate_gb', 'exp_matmul', 'sharded']
+)
 def implicit(
     potentials: CliqueVector,
     total: float = 1,
     jtree: nx.Graph | None = None,
     *,
     constraints: Sequence[Constraint] = (),
-    contraction: Callable = marginal_oracles.einsum_materialized,
+    max_intermediate_gb: float | None = 1.0,
+    exp_matmul: bool = False,
+    sharded: bool = False,
 ) -> CliqueVector:
   """Hybrid message passing: implicit for standard cliques, SS for constraints.
 
@@ -511,7 +516,10 @@ def implicit(
       total: The normalization factor.
       jtree: An optional junction tree.
       constraints: Structural constraints to handle.
-      contraction: Contraction function for log-space sum-product.
+      max_intermediate_gb: Optional GB budget per intermediate tensor.
+      exp_matmul: If True, accelerate matrix contractions via balanced exp-space
+          matmuls.
+      sharded: If True, shard contractions across all JAX devices.
 
   Returns:
       The marginals of the graphical model.
@@ -564,6 +572,13 @@ def implicit(
       if msg[0] == msg2[1] and msg[1] != msg2[0]:
         incoming_messages[msg].append(msg2)
 
+  contract = functools.partial(
+      marginal_oracles._contract,
+      max_intermediate_gb=max_intermediate_gb,
+      exp_matmul=exp_matmul,
+      sharded=sharded,
+  )
+
   # ---- Forward-backward message passing ----
   messages = {}
   for i, j in message_order:
@@ -606,7 +621,7 @@ def implicit(
         if not any(attr in inp.domain.attributes for inp in inputs):
           inputs.append(Factor.zeros(domain.project([attr])))
 
-      msg = contraction(inputs, target)
+      msg = contract(inputs, target)
       for c, post_op in post_ops:
         msg = _postprocess_log(msg, c, post_op, shared)
       messages[(i, j)] = msg
@@ -620,7 +635,7 @@ def implicit(
       for attr in shared.attributes:
         if not any(attr in inp.domain.attributes for inp in inputs):
           inputs.append(Factor.zeros(domain.project([attr])))
-      messages[(i, j)] = contraction(inputs, shared)
+      messages[(i, j)] = contract(inputs, shared)
 
   # ---- Compute beliefs ----
   result = {}
@@ -652,7 +667,7 @@ def implicit(
           if not any(attr in inp.domain.attributes for inp in adj_inputs):
             adj_inputs.append(Factor.zeros(domain.project([attr])))
 
-        belief = contraction(adj_inputs, adj_target)
+        belief = contract(adj_inputs, adj_target)
         # Normalize/exp to probability space, then post-process.
         belief = belief.normalize(total, log=True).exp()
         for c, post_op in post_ops:
@@ -663,7 +678,7 @@ def implicit(
         for attr in target.attributes:
           if not any(attr in inp.domain.attributes for inp in adj_inputs):
             adj_inputs.append(Factor.zeros(domain.project([attr])))
-        belief = contraction(adj_inputs, target)
+        belief = contract(adj_inputs, target)
         result[cl] = belief.normalize(total, log=True).exp()
 
   # Pure constraint cliques: derive marginals.

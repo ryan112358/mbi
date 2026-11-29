@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import collections
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 import concurrent.futures
 import dataclasses
 import functools
@@ -42,7 +42,9 @@ def precompile(
     rows: int,
     constraints: Sequence[Constraint] = (),
     *,
-    contraction: Callable = marginal_oracles.einsum_sharded,
+    max_intermediate_gb: float | None = 1.0,
+    exp_matmul: bool = False,
+    sharded: bool = True,
 ) -> concurrent.futures.Future:
   """Warm the JIT cache for ``synthetic_data`` asynchronously.
 
@@ -61,7 +63,10 @@ def precompile(
     constraints: Structural constraints the model is fit under.  Their
         cliques are added to the plan so the warmed JIT cache matches the
         constraint-aware ``synthetic_data`` call.
-    contraction: Contraction function for log-space sum-product.
+    max_intermediate_gb: Optional GB budget per intermediate tensor.
+    exp_matmul: If True, accelerate matrix contractions via balanced exp-space
+        matmuls.
+    sharded: If True (default), shard contractions across all JAX devices.
   """
   rows = max(1, int(rows))
   cliques = _plan_cliques(cliques, constraints, domain)
@@ -74,8 +79,10 @@ def precompile(
         abstract_potentials,
         1.0,
         jtree=plan.jtree,
-        contraction=contraction,
         return_messages=True,
+        max_intermediate_gb=max_intermediate_gb,
+        exp_matmul=exp_matmul,
+        sharded=sharded,
     ).compile()
 
     # --- Build abstract inputs for each column from structure alone ---
@@ -90,8 +97,8 @@ def precompile(
       pot_map[mapping[cl]].append(Factor.abstract(domain.project(cl)))
 
     # Messages grouped by destination clique (shapes from separators).
-    # Propagate the separator shardings produced by `einsum_sharded` onto the
-    # abstract message factors so `_generate_column.lower` sees the exact
+    # Propagate separator shardings produced by sharded message passing onto
+    # the abstract message factors so `_generate_column.lower` sees the exact
     # `NamedSharding` that `synthetic_data` will pass at runtime.
     message_order = junction_tree.message_passing_order(plan.jtree)
     msg_map: dict[tuple, list[Factor]] = collections.defaultdict(list)
@@ -125,7 +132,9 @@ def precompile(
           query=cp.query,
           parent_sizes=cp.parent_sizes,
           total=rows,
-          contraction=contraction,
+          max_intermediate_gb=max_intermediate_gb,
+          exp_matmul=exp_matmul,
+          sharded=sharded,
       ).compile()
 
   return RobustFuture(_COMPILE_POOL.submit(_compile_all))
@@ -136,7 +145,9 @@ def synthetic_data(
     rows: int,
     seed: int = 0,
     *,
-    contraction: Callable = marginal_oracles.einsum_sharded,
+    max_intermediate_gb: float | None = 1.0,
+    exp_matmul: bool = False,
+    sharded: bool = True,
 ) -> Dataset:
   """Generate synthetic data from a fitted model using Gumbel rounding.
 
@@ -148,7 +159,10 @@ def synthetic_data(
     model: A fitted ``MarkovRandomField``.
     rows: Number of records to generate.
     seed: Random seed for the JAX PRNG.
-    contraction: Contraction function for log-space sum-product.
+    max_intermediate_gb: Optional GB budget per intermediate tensor.
+    exp_matmul: If True, accelerate matrix contractions via balanced exp-space
+        matmuls.
+    sharded: If True (default), shard contractions across all JAX devices.
 
   Returns:
     A ``Dataset`` whose marginals closely match the model.
@@ -180,8 +194,10 @@ def synthetic_data(
       potentials,
       1.0,
       jtree=plan.jtree,
-      contraction=contraction,
       return_messages=True,
+      max_intermediate_gb=max_intermediate_gb,
+      exp_matmul=exp_matmul,
+      sharded=sharded,
   )
   pot_map, msg_map = _build_lookups(
       plan,
@@ -211,7 +227,9 @@ def synthetic_data(
         query=cp.query,
         parent_sizes=cp.parent_sizes,
         total=rows,
-        contraction=contraction,
+        max_intermediate_gb=max_intermediate_gb,
+        exp_matmul=exp_matmul,
+        sharded=sharded,
     )
     elapsed = time.monotonic() - t0
 
@@ -346,7 +364,14 @@ def _gather_inputs(cp, domain, pot_map, msg_map):
 
 
 @jax.jit(
-    static_argnames=['query', 'parent_sizes', 'total', 'contraction'],
+    static_argnames=[
+        'query',
+        'parent_sizes',
+        'total',
+        'max_intermediate_gb',
+        'exp_matmul',
+        'sharded',
+    ],
     # `total` is static, so root-column arrays built from it become large
     # constant subgraphs XLA would fold on the host (slow); defer to device.
     compiler_options={'xla_disable_hlo_passes': 'constant_folding'},
@@ -359,7 +384,9 @@ def _generate_column(
     query,
     parent_sizes,
     total,
-    contraction=marginal_oracles.einsum_materialized,
+    max_intermediate_gb=1.0,
+    exp_matmul=False,
+    sharded=False,
 ):
   """Fused per-column program: marginal computation + Gumbel rounding."""
   merged = functools.reduce(
@@ -375,7 +402,13 @@ def _generate_column(
       and query_domain.size() <= _ROUND_CHUNK_CELLS
   )
   if use_dense:
-    marg = contraction(inputs, query_domain)
+    marg = marginal_oracles._contract(
+        inputs,
+        query_domain,
+        max_intermediate_gb=max_intermediate_gb,
+        exp_matmul=exp_matmul,
+        sharded=sharded,
+    )
     marg = marg.normalize(total, log=True).exp().values
     idx = (
         jnp.ravel_multi_index(parent_arrays, parent_sizes, mode='wrap')
@@ -385,7 +418,12 @@ def _generate_column(
     return _gumbel_round(prng, marg.reshape(-1, marg.shape[-1]), idx, total)
 
   probs, group_id = _realized_marginals(
-      inputs, parent_arrays, query, contraction=contraction
+      inputs,
+      parent_arrays,
+      query,
+      max_intermediate_gb=max_intermediate_gb,
+      exp_matmul=exp_matmul,
+      sharded=sharded,
   )
   return _gumbel_round(prng, probs, group_id, total)
 
@@ -412,7 +450,9 @@ def _realized_marginals(
     parent_arrays,
     query,
     *,
-    contraction=marginal_oracles.einsum_materialized,
+    max_intermediate_gb=1.0,
+    exp_matmul=False,
+    sharded=False,
 ):
   """Group realized parents and evaluate conditional probabilities per group."""
   # Deduplicate realized parent tuples across the `n` records. `size=n` keeps
@@ -445,7 +485,13 @@ def _realized_marginals(
     sliced = [Factor.zeros(batch_dom)] + [
         _slice_factor(f, batch_p, chunk) for f in inputs
     ]
-    marg = contraction(sliced, batch_dom)
+    marg = marginal_oracles._contract(
+        sliced,
+        batch_dom,
+        max_intermediate_gb=max_intermediate_gb,
+        exp_matmul=exp_matmul,
+        sharded=sharded,
+    )
     return None, jnp.nan_to_num(jax.nn.softmax(marg.values))
 
   _, probs = jax.lax.scan(_body, None, padded_p)
