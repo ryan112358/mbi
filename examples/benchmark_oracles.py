@@ -16,24 +16,19 @@ from mbi.clique_vector import CliqueVector
 from mbi.domain import Domain
 from mbi.marginal_oracles import (
     message_passing_implicit,
-    einsum_fused,
-    einsum_materialized,
-    einsum_semistable,
     message_passing_hugin,
     message_passing_shafer_shenoy,
 )
 
 ORACLES = [
-    ("message_passing_implicit+materialized", message_passing_implicit),
+    ("message_passing_implicit", message_passing_implicit),
     (
-        "message_passing_implicit+fused",
-        functools.partial(message_passing_implicit, contraction=einsum_fused),
+        "message_passing_implicit+exp_matmul",
+        functools.partial(message_passing_implicit, exp_matmul=True),
     ),
     (
-        "message_passing_implicit+semistable",
-        functools.partial(
-            message_passing_implicit, contraction=einsum_semistable
-        ),
+        "message_passing_implicit+sharded",
+        functools.partial(message_passing_implicit, sharded=True),
     ),
     ("message_passing_hugin", message_passing_hugin),
     ("message_passing_shafer_shenoy", message_passing_shafer_shenoy),

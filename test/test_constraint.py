@@ -335,20 +335,6 @@ class TestOracleIntegration(unittest.TestCase):
     for cl in cliques:
       np.testing.assert_allclose(float(result[cl].sum()), 1.0, atol=1e-5)
 
-  def test_implicit_einsum_semistable_raises(self):
-    from mbi import marginal_oracles
-
-    domain, cliques, potentials = self._make_model()
-    c = self._diagonal_constraint(domain)
-
-    with self.assertRaises(ValueError):
-      marginal_oracles.message_passing_implicit(
-          potentials,
-          total=1.0,
-          constraints=(c,),
-          contraction=marginal_oracles.einsum_semistable,
-      )
-
   def test_hugin_warns(self):
     import warnings as w
     from mbi import marginal_oracles

@@ -1,8 +1,10 @@
 import doctest
 import functools
 import itertools
+import math
 import os
 import unittest
+from unittest import mock
 
 os.environ.setdefault("XLA_FLAGS", "--xla_force_host_platform_device_count=4")
 
@@ -20,10 +22,6 @@ from mbi.extensions.message_passing import implicit as ext_implicit
 from mbi.extensions.message_passing import shafer_shenoy as ext_shafer_shenoy
 from mbi.factor import Factor
 from mbi.marginal_oracles import (
-    einsum_fused,
-    einsum_materialized,
-    einsum_semistable,
-    einsum_sharded,
     message_passing_hugin,
     message_passing_implicit,
     message_passing_shafer_shenoy,
@@ -57,77 +55,48 @@ def _bulk_variable_elimination_oracle(
   )
 
 
-_einsum_fused_scanned = functools.partial(
-    einsum_fused, max_intermediate_gb=64e-9
+_implicit_scanned = functools.partial(
+    message_passing_implicit, max_intermediate_gb=64e-9
 )
-_einsum_fused_exp_matmul = functools.partial(einsum_fused, exp_matmul=True)
-_einsum_fused_exp_matmul_scanned = functools.partial(
-    einsum_fused, exp_matmul=True, max_intermediate_gb=64e-9
+_implicit_sharded = functools.partial(message_passing_implicit, sharded=True)
+_implicit_sharded_scanned = functools.partial(
+    message_passing_implicit, sharded=True, max_intermediate_gb=64e-9
 )
-_einsum_sharded_fused = functools.partial(
-    einsum_sharded, contraction=_einsum_fused_scanned
+_implicit_exp_matmul = functools.partial(
+    message_passing_implicit, exp_matmul=True
 )
-_einsum_sharded_exp_matmul = functools.partial(
-    einsum_sharded, contraction=_einsum_fused_exp_matmul_scanned
+_implicit_exp_matmul_scanned = functools.partial(
+    message_passing_implicit, exp_matmul=True, max_intermediate_gb=64e-9
 )
-
-# Contraction functions for the IMPLICIT schedule.
-_SEMIRING_CONTRACTIONS = [
-    einsum_materialized,
-    einsum_fused,
-    _einsum_fused_scanned,
-    einsum_sharded,
-    _einsum_sharded_fused,
-]
-_EXP_MATMUL_CONTRACTIONS = [
-    _einsum_fused_exp_matmul,
-    _einsum_fused_exp_matmul_scanned,
-    _einsum_sharded_exp_matmul,
-]
-_CONTRACTIONS = (
-    _SEMIRING_CONTRACTIONS + _EXP_MATMUL_CONTRACTIONS + [einsum_semistable]
+_implicit_sharded_exp_matmul = functools.partial(
+    message_passing_implicit, sharded=True, exp_matmul=True
 )
 
 _IMPLICIT_SEMIRING_ORACLES = [
-    functools.partial(message_passing_implicit, contraction=c)
-    for c in _SEMIRING_CONTRACTIONS
+    message_passing_implicit,
+    _implicit_scanned,
+    _implicit_sharded,
+    _implicit_sharded_scanned,
 ]
 _IMPLICIT_EXP_MATMUL_ORACLES = [
-    functools.partial(message_passing_implicit, contraction=c)
-    for c in _EXP_MATMUL_CONTRACTIONS
+    _implicit_exp_matmul,
+    _implicit_exp_matmul_scanned,
+    _implicit_sharded_exp_matmul,
 ]
-_implicit_materialized = functools.partial(
-    message_passing_implicit, contraction=einsum_materialized
-)
-_implicit_fused = functools.partial(
-    message_passing_implicit, contraction=einsum_fused
-)
-_implicit_sharded = functools.partial(
-    message_passing_implicit, contraction=einsum_sharded
-)
-_implicit_constraints_materialized = functools.partial(
-    ext_implicit,
-    contraction=einsum_materialized,
-)
-_implicit_constraints_fused = functools.partial(
-    ext_implicit,
-    contraction=einsum_fused,
-)
-
+_IMPLICIT_ORACLES = _IMPLICIT_SEMIRING_ORACLES + _IMPLICIT_EXP_MATMUL_ORACLES
 
 _ORACLES = [
     marginal_oracles.brute_force_marginals,
     marginal_oracles.einsum_marginals,
     marginal_oracles.message_passing_stable,
     marginal_oracles.message_passing_shafer_shenoy,
-    marginal_oracles.message_passing_fast,
-    _implicit_materialized,
-    _implicit_fused,
+    message_passing_implicit,
     _implicit_sharded,
+    _implicit_exp_matmul,
     message_passing_hugin,
     ext_shafer_shenoy,
-    _implicit_constraints_materialized,
-    _implicit_constraints_fused,
+    ext_implicit,
+    functools.partial(ext_implicit, exp_matmul=True),
     _variable_elimination_oracle,
     _calculate_many_oracle,
     _bulk_variable_elimination_oracle,
@@ -137,8 +106,7 @@ _STABLE_ORACLES = [
     marginal_oracles.brute_force_marginals,
     message_passing_shafer_shenoy,
     ext_shafer_shenoy,
-    *_IMPLICIT_SEMIRING_ORACLES,
-    *_IMPLICIT_EXP_MATMUL_ORACLES,
+    *_IMPLICIT_ORACLES,
 ]
 
 _DOMAIN = Domain(["a", "b", "c", "d"], [2, 3, 4, 5])
@@ -288,13 +256,11 @@ class TestMarginalOracles(unittest.TestCase):
           mu1[cl].datavector(), mu2[cl].datavector(), atol=1e-5
       )
 
-  @parameterized.expand(itertools.product(_CONTRACTIONS, _CLIQUE_SETS))
-  def test_contraction_matches_brute_force(
-      self, contraction, cliques, total=10
-  ):
-    """Every contraction function produces identical marginals to brute force."""
+  @parameterized.expand(itertools.product(_IMPLICIT_ORACLES, _CLIQUE_SETS))
+  def test_implicit_modes_match_brute_force(self, oracle, cliques, total=10):
+    """Every message_passing_implicit mode produces identical marginals to brute force."""
     theta = CliqueVector.random(_DOMAIN, cliques)
-    mu1 = message_passing_implicit(theta, total, contraction=contraction)
+    mu1 = oracle(theta, total)
     mu2 = marginal_oracles.brute_force_marginals(theta, total)
     for cl in cliques:
       np.testing.assert_allclose(
@@ -323,23 +289,17 @@ class TestMarginalOracles(unittest.TestCase):
           mu1[cl].datavector(), mu2[cl].datavector(), atol=1e-5
       )
 
-  @parameterized.expand([einsum_semistable, _einsum_fused_exp_matmul])
-  def test_logsumexp_only_contractions_reject_max_plus(self, contraction):
+  def test_exp_matmul_rejects_max_plus(self):
     theta = CliqueVector.random(_DOMAIN, [("a", "b"), ("b", "c")])
     with self.assertRaises(ValueError):
       message_passing_implicit(
-          theta, contraction=contraction, semiring=Semiring.MAX_PLUS
+          theta, exp_matmul=True, semiring=Semiring.MAX_PLUS
       )
 
   @parameterized.expand(
       itertools.product(
-          [
-              message_passing_hugin,
-              message_passing_shafer_shenoy,
-              marginal_oracles.message_passing_fast,
-          ]
-          + _IMPLICIT_SEMIRING_ORACLES
-          + _IMPLICIT_EXP_MATMUL_ORACLES,
+          [message_passing_hugin, message_passing_shafer_shenoy]
+          + _IMPLICIT_ORACLES,
           _CLIQUE_SETS,
       )
   )
@@ -363,15 +323,24 @@ class TestMarginalOracles(unittest.TestCase):
             grad_log_z[cl].datavector(), p[cl].datavector(), atol=1e-5
         )
 
+  def test_unnormalized_log_beliefs_huge_unused_domain(self):
+    attrs = [f"x{i}" for i in range(200)]
+    dom = Domain(attrs, [100] * 200)
+    cliques = [("x0", "x1"), ("x1", "x2")]
+    active_dom = dom.project(["x0", "x1", "x2"])
+    theta_active = CliqueVector.random(active_dom, cliques)
+    theta = CliqueVector(dom, cliques, theta_active.tables)
+    b_full = message_passing_implicit(theta, None)
+    b_active = message_passing_implicit(theta_active, None)
+    expected_offset = 197 * math.log(100)
+    for cl in cliques:
+      np.testing.assert_allclose(
+          b_full[cl].values, b_active[cl].values + expected_offset, rtol=1e-5
+      )
+
   def test_doctest(self):
     failures, _ = doctest.testmod(marginal_oracles)
     self.assertEqual(failures, 0)
-
-  def test_shard_mesh_multi_attribute(self):
-    merged = Domain(["a", "b", "c"], [6, 4, 10])
-    dom = Domain(["c"], [10])
-    mesh = marginal_oracles._shard_mesh(merged, dom)
-    self.assertEqual(dict(mesh.shape), {"a": 2, "b": 2})
 
   def test_merge_subset_factors(self):
     dom = Domain(["a", "b", "c"], [2, 3, 4])
@@ -409,30 +378,33 @@ class TestMarginalOracles(unittest.TestCase):
     ]
     theta = CliqueVector.random(dom, cliques)
     seen_domains = []
+    real_contract = marginal_oracles._contract
 
-    def recording_contraction(
-        log_factors, target_dom, semiring=Semiring.LOG_SUM_EXP
+    def recording_contract(factors, target_dom, *args, **kwargs):
+      seen_domains.append([frozenset(f.domain.attributes) for f in factors])
+      return real_contract(factors, target_dom, *args, **kwargs)
+
+    # Clear JIT cache so the spy wraps tracing for each semiring.
+    message_passing_implicit.clear_cache()
+    with mock.patch.object(
+        marginal_oracles, "_contract", side_effect=recording_contract
     ):
-      seen_domains.append([frozenset(f.domain.attributes) for f in log_factors])
-      return einsum_fused(log_factors, target_dom, semiring=semiring)
-
-    for sr in (Semiring.LOG_SUM_EXP, Semiring.MAX_PLUS):
-      seen_domains.clear()
-      actual = message_passing_implicit(
-          theta, 10.0, contraction=recording_contraction, semiring=sr
-      )
-      expected = marginal_oracles.brute_force_marginals(
-          theta, 10.0, semiring=sr
-      )
-      for cl in cliques:
-        np.testing.assert_allclose(
-            actual[cl].datavector(), expected[cl].datavector(), atol=1e-5
+      for sr in (Semiring.LOG_SUM_EXP, Semiring.MAX_PLUS):
+        seen_domains.clear()
+        actual = message_passing_implicit(theta, 10.0, semiring=sr)
+        expected = marginal_oracles.brute_force_marginals(
+            theta, 10.0, semiring=sr
         )
-      for domains in seen_domains:
-        for i, d1 in enumerate(domains):
-          for j, d2 in enumerate(domains):
-            if i != j:
-              self.assertFalse(d1 <= d2, f"Nested factors passed: {domains}")
+        for cl in cliques:
+          np.testing.assert_allclose(
+              actual[cl].datavector(), expected[cl].datavector(), atol=1e-5
+          )
+        self.assertTrue(seen_domains)
+        for domains in seen_domains:
+          for i, d1 in enumerate(domains):
+            for j, d2 in enumerate(domains):
+              if i != j:
+                self.assertFalse(d1 <= d2, f"Nested factors passed: {domains}")
 
 
 class TestDefaultOracle(unittest.TestCase):
@@ -520,8 +492,8 @@ _CONSTRAINED_CLIQUE_SETS = [
 
 _CONSTRAINED_ORACLES = [
     ext_shafer_shenoy,
-    functools.partial(ext_implicit, contraction=einsum_materialized),
-    functools.partial(ext_implicit, contraction=einsum_fused),
+    ext_implicit,
+    functools.partial(ext_implicit, exp_matmul=True),
 ]
 
 # Baseline oracles that accept constraints= and fold them as -inf potentials.

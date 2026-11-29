@@ -4,8 +4,8 @@ This module provides marginal oracles that compute marginals from the
 log-space potentials of a discrete graphical model.  Three junction tree
 schedules are available:
 
-- ``message_passing_implicit``: Implicit-factor message passing using a
-  configurable contraction function (default: ``einsum_fused``).
+- ``message_passing_implicit``: Implicit-factor message passing backed by
+  ``mbi.einsum``.
 - ``message_passing_hugin``: Classic HUGIN algorithm with belief subtraction.
 - ``message_passing_shafer_shenoy``: Shafer-Shenoy algorithm with neighbor collection.
 
@@ -17,7 +17,7 @@ hardware and clique structure::
 """
 
 import collections
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 import concurrent.futures
 import functools
 import itertools
@@ -29,7 +29,6 @@ import warnings
 import jax
 import jax.numpy as jnp
 import networkx as nx
-import numpy as np
 
 from . import einsum, junction_tree
 from ._future import RobustFuture
@@ -88,245 +87,34 @@ class MarginalOracle(Protocol):
     """
 
 
-def sum_product(
-    factors: list[Factor], dom: Domain, einsum_fn: Callable = jnp.einsum
-) -> Factor:
-  """Compute the sum-of-products of a list of Factors using einsum.
-
-  Args:
-      factors: A list of Factors.
-      dom: The target domain of the output factor.
-
-  Returns:
-      sum_{S - D} prod_i F_i,
-      where
-          * F_i = factors[i]
-          * D = dom
-          * S = union of domains of F_i
-  """
-
-  attrs = sorted(set.union(*[set(f.domain) for f in factors]).union(set(dom)))
-  mapping = dict(zip(attrs, _EINSUM_LETTERS))
-
-  def convert(d):
-    return "".join(mapping[a] for a in d.attributes)
-
-  formula = ",".join(convert(f.domain) for f in factors) + "->" + convert(dom)
-  values = einsum_fn(
-      formula,
-      *[f.values for f in factors],
-      optimize="auto",
-      precision=jax.lax.Precision.HIGHEST,
-  )
-  return Factor(dom, values)
-
-
-def einsum_semistable(
-    log_factors: list[Factor],
-    dom: Domain,
-    einsum_fn: Callable = jnp.einsum,
-    *,
-    semiring: Semiring = Semiring.LOG_SUM_EXP,
-) -> Factor:
-  """Compute the log-space sum-product via the exp-normalize trick.
-
-  Subtracts per-factor maxima for numerical stability, exponentiates,
-  runs a standard multiply-sum einsum, then maps back to log space.
-  Fast and memory-efficient (no super-factor materialization), but
-  can produce NaN when factor magnitudes span a very wide range.
-
-  Args:
-      log_factors: Factors in log space.
-      dom: Target domain for the output.
-      einsum_fn: Einsum implementation to use (default: ``jnp.einsum``).
-      semiring: Must be ``Semiring.LOG_SUM_EXP``.
-
-  Returns:
-      A Factor over *dom* containing the result in log space.
-  """
-  if semiring != Semiring.LOG_SUM_EXP:
-    raise ValueError("einsum_semistable only supports Semiring.LOG_SUM_EXP.")
-  maxes = [
-      f.max(f.domain.marginalize(dom.attributes).attributes)
-      for f in log_factors
-  ]
-  stable_factors = [(f - m).exp() for f, m in zip(log_factors, maxes)]
-  return sum_product(stable_factors, dom, einsum_fn).log() + sum(maxes)
-
-
-def einsum_materialized(
-    log_factors: list[Factor],
-    dom: Domain,
-    semiring: Semiring = Semiring.LOG_SUM_EXP,
-) -> Factor:
-  """Compute the log-space sum-product by materializing the combined factor.
-
-  Combines all log-factors into a single super-factor (via addition in
-  log-space), then reduces over the non-target dimensions with
-  ``semiring.reduce``. Numerically stable because no exp/log round-trip is
-  needed, but may require O(product of all domain sizes) memory for the
-  intermediate super-factor.
-
-  Args:
-      log_factors: Factors in log space.
-      dom: Target domain for the output.
-      semiring: Log-space semiring (default: ``Semiring.LOG_SUM_EXP``).
-
-  Returns:
-      A Factor over *dom* in log space.
-  """
-  combined = functools.reduce(lambda a, b: a + b, log_factors)
-  return combined.project(dom.attributes, reduction_fn=semiring.reduce)
-
-
-def einsum_fused(
-    log_factors: list[Factor],
+def _contract(
+    factors: Sequence[Factor],
     dom: Domain,
     semiring: Semiring = Semiring.LOG_SUM_EXP,
     *,
     max_intermediate_gb: float | None = 1.0,
     exp_matmul: bool = False,
+    sharded: bool = False,
 ) -> Factor:
-  """Compute the log-space sum-product using ``einsum.einsum``.
+  """Contracts log-space Factors onto dom via mbi.einsum.einsum."""
+  attrs = sorted(set.union(*(set(f.domain) for f in factors), set(dom)))
+  mapping = dict(zip(attrs, _EINSUM_LETTERS))
 
-  Delegates to ``einsum.einsum`` over the given semiring, allowing the
-  XLA compiler to fuse the combine and reduce steps. When an intermediate
-  would exceed ``max_intermediate_gb``, axes are scanned sequentially to
-  bound peak memory.
+  def _convert(d: Domain) -> str:
+    return "".join(mapping[a] for a in d.attributes)
 
-  Args:
-      log_factors: Factors in log space.
-      dom: Target domain for the output.
-      semiring: Log-space semiring (default: ``Semiring.LOG_SUM_EXP``).
-      max_intermediate_gb: Maximum GB per intermediate tensor, or ``None`` to
-        disable sequential scanning (default: 1.0).
-      exp_matmul: If True (``Semiring.LOG_SUM_EXP`` only), accelerate matrix
-        contractions via balanced exp-space matmuls.
-
-  Returns:
-      A Factor over *dom* in log space.
-  """
-  einsum_fn = functools.partial(
-      einsum.einsum,
+  formula = ",".join(_convert(f.domain) for f in factors) + "->" + _convert(dom)
+  values = einsum.einsum(
+      formula,
+      *[f.values for f in factors],
       semiring=semiring,
+      optimize="auto",
+      precision=jax.lax.Precision.HIGHEST,
       max_intermediate_gb=max_intermediate_gb,
       exp_matmul=exp_matmul,
+      sharded=sharded,
   )
-  return sum_product(log_factors, dom, einsum_fn=einsum_fn)
-
-
-def _shard_mesh(merged: Domain, dom: Domain) -> jax.sharding.Mesh:
-  """Construct a device mesh that shards attributes of ``merged`` across JAX devices.
-
-  Greedily assigns prime factors of ``jax.device_count()`` to attributes in
-  ``merged``, preferring eliminated attributes (those not in ``dom``) so
-  cross-device reductions use in-place ``psum``/``pmax`` collectives over
-  ``all_gather``, then minimizing per-device padded chunk growth
-  (``ceil(size / shards)``), and breaking ties by larger current chunk size.
-
-  In the 4-device example below, ``'c'`` is in ``dom``, so eliminated
-  attributes ``'a'`` and ``'b'`` are preferred. The first factor of 2 shards
-  ``'a'`` (chunk ``6 -> 3``), and the second shards ``'b'`` (chunk ``4 -> 2``
-  with no padding) rather than padding ``'a'`` from 6 to 8::
-
-      merged = Domain(['a', 'b', 'c'], [6, 4, 10])
-      dom = Domain(['c'], [10])
-      mesh = _shard_mesh(merged, dom)  # dict(mesh.shape) == {'a': 2, 'b': 2}
-
-  Args:
-      merged: Joint domain across all input factors and the output domain.
-      dom: Target output domain of the contraction.
-
-  Returns:
-      A ``jax.sharding.Mesh`` whose axis names are a subset of ``merged``'s
-      attributes and whose axis sizes multiply to ``jax.device_count()``.
-  """
-  axes = {a: 1 for a in merged.attributes}
-  n, d = jax.device_count(), 2
-  chunk = lambda a, k: math.ceil(merged[a] / k)
-  while n > 1:
-    while n % d == 0:
-      ratio = lambda a: chunk(a, axes[a] * d) / chunk(a, axes[a])
-      key = lambda a: (ratio(a) == 1, a in dom, ratio(a), -chunk(a, axes[a]))
-      axes[min(merged.attributes, key=key)] *= d
-      n //= d
-    d += 1
-  axes = {a: k for a, k in axes.items() if k > 1}
-  devices = np.array(jax.devices()).reshape(tuple(axes.values()))
-  return jax.sharding.Mesh(devices, tuple(axes))
-
-
-def einsum_sharded(
-    log_factors: list[Factor],
-    dom: Domain,
-    semiring: Semiring = Semiring.LOG_SUM_EXP,
-    *,
-    contraction: Callable = einsum_materialized,
-) -> Factor:
-  """Compute the log-space sum-product sharded across all JAX devices.
-
-  Splits attributes across devices via ``Factor.pad`` and ``jax.shard_map``,
-  runs ``contraction`` on each device's local slice, and combines the partial
-  results with a collective reduction or ``all_gather``.
-
-  Args:
-      log_factors: Factors in log space.
-      dom: Target domain for the output.
-      semiring: Log-space semiring (default: ``Semiring.LOG_SUM_EXP``).
-      contraction: Per-device contraction function (default:
-        ``einsum_materialized``).
-
-  Returns:
-      A Factor over *dom* in log space.
-  """
-  merged = functools.reduce(lambda a, b: a.merge(b.domain), log_factors, dom)
-  if jax.device_count() <= 1 or len(merged) == 0:
-    return contraction(log_factors, dom, semiring=semiring)
-
-  mesh = _shard_mesh(merged, dom)
-  chunks = {a: math.ceil(merged[a] / d) for a, d in mesh.shape.items()}
-  local_dom = Domain.fromdict({**merged.config, **chunks})
-  elim = tuple(a for a in mesh.axis_names if a not in dom)
-  kept = [a for a in mesh.axis_names if a in dom]
-
-  def _slice(f: Factor) -> Factor:
-    if not any(a in mesh.shape for a in f.domain.attributes):
-      return f
-    val = f.pad(mesh, "-inf").values
-    for i, a in enumerate(f.domain.attributes):
-      if a in mesh.shape:
-        val = jax.lax.dynamic_slice_in_dim(
-            val, jax.lax.axis_index(a) * chunks[a], chunks[a], axis=i
-        )
-    return Factor(local_dom.project(f.domain.attributes), val)
-
-  @functools.partial(
-      jax.shard_map,
-      mesh=mesh,
-      in_specs=jax.sharding.PartitionSpec(),
-      out_specs=jax.sharding.PartitionSpec(),
-      check_vma=False,
-  )
-  def _kernel(factors: list[Factor]) -> Factor:
-    local = [_slice(f) for f in factors]
-    out_dom = local_dom.project(dom.attributes)
-    val = contraction(local, out_dom, semiring=semiring).values
-    if elim:
-      if semiring == Semiring.MAX_PLUS:
-        val = jax.lax.pmax(val, elim)
-      elif semiring == Semiring.LOG_SUM_EXP:
-        m = jax.lax.pmax(jax.lax.stop_gradient(val), elim)
-        shift = jnp.where(jnp.isneginf(m), 0.0, m)
-        val = m + jnp.log(jax.lax.psum(jnp.exp(val - shift), elim))
-      else:
-        raise ValueError(f"einsum_sharded does not support {semiring}.")
-    for a in kept:
-      axis = dom.attributes.index(a)
-      val = jax.lax.all_gather(val, a, axis=axis, tiled=True)
-      val = jax.lax.slice_in_dim(val, 0, dom[a], axis=axis)
-    return Factor(dom, val)
-
-  return _kernel(log_factors)
+  return Factor(dom, values)
 
 
 def _fold_constraints(
@@ -530,7 +318,14 @@ def _merge_subset_factors(
 
 
 @jax.jit(
-    static_argnames=["jtree", "contraction", "return_messages", "semiring"]
+    static_argnames=[
+        "jtree",
+        "return_messages",
+        "semiring",
+        "max_intermediate_gb",
+        "exp_matmul",
+        "sharded",
+    ]
 )
 def message_passing_implicit(
     potentials: CliqueVector,
@@ -538,18 +333,16 @@ def message_passing_implicit(
     jtree: nx.Graph | None = None,
     *,
     constraints: Sequence[Constraint] = (),
-    contraction: Callable = einsum_materialized,
     return_messages: bool = False,
     semiring: Semiring = Semiring.LOG_SUM_EXP,
+    max_intermediate_gb: float | None = 1.0,
+    exp_matmul: bool = False,
+    sharded: bool = False,
 ) -> CliqueVector | tuple[CliqueVector, dict]:
-  """Implicit-factor message passing using a contraction function.
+  """Implicit-factor message passing backed by ``mbi.einsum``.
 
-  Keeps potentials in their original factored form and computes messages
-  via the given contraction function.  Most memory-efficient — never
-  materializes super-clique tables.
-
-  The default contraction (``einsum_materialized``) is the fastest on GPU.
-  For better ``-inf`` tolerance, use ``einsum_fused``.
+  Keeps potentials in their original factored form and contracts messages
+  via ``mbi.einsum.einsum`` without materializing super-clique tables.
 
   Args:
       potentials: Potentials of a graphical model.
@@ -557,18 +350,16 @@ def message_passing_implicit(
       jtree: Pre-computed junction tree (optional).
       constraints: Structural constraints folded into potentials as
           ``-inf``/``0`` factors before inference.
-      contraction: Contraction function for log-space sum-product.
       return_messages: If True, return ``(marginals, messages)`` where
           *messages* is a dict mapping ``(clique_i, clique_j)`` to the
           log-space message Factor sent from *i* to *j*.
       semiring: Either ``Semiring.LOG_SUM_EXP`` (default) or ``Semiring.MAX_PLUS``.
+      max_intermediate_gb: Optional GB budget per intermediate tensor; scans
+          axes sequentially when exceeded (default: 1.0).
+      exp_matmul: If True (``Semiring.LOG_SUM_EXP`` only), accelerate matrix
+          contractions via balanced exp-space matmuls.
+      sharded: If True, shard contractions across all JAX devices.
   """
-  if constraints and contraction is einsum_semistable:
-    raise ValueError(
-        "einsum_semistable is not compatible with constraints"
-        " (-inf potentials). Use einsum_fused or the default"
-        " einsum_materialized instead."
-    )
   potentials, input_cliques = _fold_constraints(potentials, constraints)
   if len(potentials.cliques) == 0:
     result = CliqueVector(potentials.domain, [], {})
@@ -599,8 +390,13 @@ def message_passing_implicit(
       if msg[0] == msg2[1] and msg[1] != msg2[0]:
         incoming_messages[msg].append(msg2)
 
-  if semiring != Semiring.LOG_SUM_EXP:
-    contraction = functools.partial(contraction, semiring=semiring)
+  contract = functools.partial(
+      _contract,
+      semiring=semiring,
+      max_intermediate_gb=max_intermediate_gb,
+      exp_matmul=exp_matmul,
+      sharded=sharded,
+  )
 
   messages = {}
   for i, j in message_order:
@@ -613,7 +409,7 @@ def message_passing_implicit(
       if not any(attr in input.domain.attributes for input in inputs):
         inputs.append(Factor.zeros(domain.project([attr])))
 
-    messages[(i, j)] = contraction(inputs, shared)
+    messages[(i, j)] = contract(inputs, shared)
 
   if return_messages:
     return CliqueVector(potentials.domain, [], {}), messages
@@ -625,19 +421,17 @@ def message_passing_implicit(
     inputs = _merge_subset_factors(input_potentials + input_messages, domain)
     for cl2 in inverse_mapping[cl]:
       if cl2 in input_cliques:
-        beliefs[cl2] = contraction(inputs, domain.project(cl2))
+        beliefs[cl2] = contract(inputs, domain.project(cl2))
 
   beliefs = CliqueVector(potentials.domain, input_cliques, beliefs)
   if total is None and semiring == Semiring.LOG_SUM_EXP:
-    beliefs = beliefs + math.log(potentials.domain.size() // domain.size())
+    unused = potentials.domain.invert(domain.attributes)
+    beliefs = beliefs + sum(math.log(potentials.domain[a]) for a in unused)
   marginals = _finalize_beliefs(beliefs, input_cliques, total, semiring)
   return (marginals, messages) if return_messages else marginals
 
 
-# Backward-compatible aliases.
-message_passing_fast = functools.partial(
-    message_passing_implicit, contraction=einsum_semistable
-)
+# Backward-compatible alias.
 message_passing_stable = message_passing_hugin
 
 
@@ -767,7 +561,6 @@ def brute_force_marginals(
 def einsum_marginals(
     potentials: CliqueVector,
     total: jax.Array | float = 1,
-    einsum_fn: Callable = jnp.einsum,
     *,
     constraints: Sequence[Constraint] = (),
 ) -> CliqueVector:
@@ -778,7 +571,6 @@ def einsum_marginals(
   Args:
       potentials: Potentials of a graphical model.
       total: Normalization constant.
-      einsum_fn: Einsum function to use.
       constraints: Structural constraints. Raises ValueError if non-empty.
   """
   if constraints:
@@ -797,9 +589,7 @@ def einsum_marginals(
       potentials.cliques,
       {
           cl: (
-              einsum_semistable(
-                  inputs, potentials[cl].domain, einsum_fn=einsum_fn
-              )
+              _contract(inputs, potentials[cl].domain)
               .normalize(total, log=True)
               .exp()
           )
