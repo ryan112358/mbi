@@ -38,7 +38,7 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--estimator",
-        choices=["MD", "RDA", "LBFGS", "IG"],
+        choices=["MD", "RDA", "IG"],
         nargs="+",
         help="estimators",
     )
@@ -93,13 +93,6 @@ if __name__ == "__main__":
             )
         if estimator == "IG":
             model = estimation.InteriorGradient().estimate(
-                data.domain,
-                measurements,
-                iters=args.iters,
-                callback_fn=callback_fn,
-            )
-        if estimator == "LBFGS":
-            model = estimation.LBFGS().estimate(
                 data.domain,
                 measurements,
                 iters=args.iters,

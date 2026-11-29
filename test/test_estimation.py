@@ -204,10 +204,12 @@ class TestEstimation(unittest.TestCase):
     mu = CliqueVector(_DOMAIN, cliques, {cl: P.project(cl) for cl in cliques})
 
     loss = marginal_loss.mle_loss_fn(mu)
-    model_lbfgs = estimation.LBFGS().estimate(_DOMAIN, loss, known_total=total)
+    model = estimation.UniversalAcceleratedMethod().estimate(
+        _DOMAIN, loss, known_total=total
+    )
     for cl in cliques:
       expected = mu.project(cl).datavector()
-      actual = model_lbfgs.project(cl).datavector()
+      actual = model.project(cl).datavector()
       np.testing.assert_allclose(actual, expected, atol=1e-2 * total)
 
   def test_tol_none_runs_all_iters(self):
@@ -227,9 +229,12 @@ class TestEstimation(unittest.TestCase):
     )
     self.assertEqual(len(calls), math.ceil(200 / estimation.CALLBACK_EVERY))
 
-  @parameterized.expand([estimation.MirrorDescent, estimation.LBFGS])
+  @parameterized.expand([
+      estimation.MirrorDescent,
+      estimation.UniversalAcceleratedMethod,
+  ])
   def test_tol_stops_early(self, estimator_cls):
-    # Monotone methods plateau and stop before the budget, still accurate.
+    # Converged estimators stop before the budget while staying accurate.
     measurements = fake_measurements([("a", "b"), ("b", "c"), ("c", "d")])
     loss_fn = marginal_loss.from_linear_measurements(measurements, _DOMAIN)
     calls = []
@@ -250,7 +255,6 @@ class TestEstimation(unittest.TestCase):
       estimation.MirrorDescent,
       estimation.DualAveraging,
       estimation.InteriorGradient,
-      estimation.LBFGS,
       estimation.UniversalAcceleratedMethod,
   ])
   def test_tol_supported_by_all_estimators(self, estimator_cls):
@@ -280,7 +284,7 @@ class TestEstimation(unittest.TestCase):
     initial_gap = float(estimation.primal_dual_gap(loss_fn, uniform))
     self.assertGreater(initial_gap, 0.05)
 
-    model = estimation.LBFGS().estimate(
+    model = estimation.MirrorDescent().estimate(
         _DOMAIN, loss_fn, known_total=1.0, iters=1000, tol=1e-5
     )
     marginals = getattr(model, "marginals")
@@ -292,7 +296,7 @@ class TestEstimation(unittest.TestCase):
     interior_loss_fn = marginal_loss.from_linear_measurements(
         fake_measurements(cliques), _DOMAIN
     )
-    interior_model = estimation.LBFGS().estimate(
+    interior_model = estimation.MirrorDescent().estimate(
         _DOMAIN, interior_loss_fn, known_total=1.0, iters=1000, tol=1e-5
     )
     interior_marginals = getattr(interior_model, "marginals")
@@ -373,7 +377,6 @@ class TestEstimation(unittest.TestCase):
       estimation.MirrorDescent,
       estimation.DualAveraging,
       estimation.InteriorGradient,
-      estimation.LBFGS,
       estimation.UniversalAcceleratedMethod,
   ])
   def test_estimator_with_constraints(self, estimator_cls):
@@ -409,7 +412,6 @@ class TestEstimation(unittest.TestCase):
       estimation.MirrorDescent,
       estimation.DualAveraging,
       estimation.InteriorGradient,
-      estimation.LBFGS,
       estimation.UniversalAcceleratedMethod,
   ])
   def test_estimator_with_structural_zero_constraints(self, estimator_cls):
@@ -451,7 +453,6 @@ class TestEstimation(unittest.TestCase):
       estimation.MirrorDescent,
       estimation.DualAveraging,
       estimation.InteriorGradient,
-      estimation.LBFGS,
       estimation.UniversalAcceleratedMethod,
   ])
   def test_warm_start_expanding_cliques(self, estimator_cls):
