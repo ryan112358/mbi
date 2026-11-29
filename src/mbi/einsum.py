@@ -530,6 +530,9 @@ def _plan_sequential_axes(
     optimize: str | bool = "auto",
 ) -> str:
   """Plans sequential axes to keep the largest einsum intermediate within budget."""
+  # Greedily peel the smallest axis belonging to the largest tensor in the
+  # jnp.einsum_path contraction tree until the peak intermediate has at most
+  # max_intermediate_elements entries.
   in_terms, out_str, sizes = _parse_formula(formula, shapes)
   peeled: list[str] = []
 
