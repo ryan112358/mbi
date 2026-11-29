@@ -4,9 +4,8 @@ This module provides a flexible set of optimization algorithms, each sharing the
 the same API.  The supported algorithms are:
 1. Universal accelerated mirror descent [our recommended algorithm]
 2. Mirror Descent
-3. L-BFGS (using back-belief propagation)
-4. Regularized Dual Averaging
-5. Interior Gradient
+3. Regularized Dual Averaging
+4. Interior Gradient
 
 Each algorithm can be given an initial set of potentials, or can automatically
 intialize the potentials to zero for you.  Any CliqueVector of potentials that
@@ -26,7 +25,6 @@ from typing import Any, NamedTuple
 import jax
 import jax.numpy as jnp
 import numpy as np
-import optax
 from jax.typing import ArrayLike
 
 from . import einsum, marginal_loss, marginal_oracles
@@ -480,13 +478,6 @@ class InteriorGradientState(NamedTuple):
   inv_lipschitz: jax.Array | float
 
 
-class LBFGSState(NamedTuple):
-  """State for L-BFGS optimization on potentials."""
-
-  potentials: CliqueVector
-  opt_state: Any
-
-
 class _AcceleratedStepSearchState(NamedTuple):
   """State for Universal Accelerated Method step search.
 
@@ -739,93 +730,6 @@ class InteriorGradient(Estimator):
     x = (1 - a) * state.x + a * z
     return InteriorGradientState(
         x, potentials, c, y, z, loss, state.inv_lipschitz
-    )
-
-
-@dataclasses.dataclass(frozen=True)
-class LBFGS(Estimator):
-  """L-BFGS estimator for graphical models.
-
-  Optimizes the potentials (theta) directly via L-BFGS, back-propagating
-  through the marginal inference oracle.  The loss is convex w.r.t. marginals
-  but typically non-convex w.r.t. potentials; in practice, L-BFGS still
-  converges well.
-
-  See `"Learning Graphical Model Parameters with Approximate Marginal
-  Inference" <https://arxiv.org/abs/1301.3193>`_.
-
-  Attributes:
-      marginal_oracle: The function to compute marginals from potentials.
-          If ``None`` (default), uses ``default_oracle()`` to auto-select.
-  """
-
-  marginal_oracle: marginal_oracles.MarginalOracle | None = None
-
-  def _init(  # pyrefly: ignore[bad-override]  # intentional estimator-specific hook
-      self,
-      domain,
-      loss_fn,
-      known_total,
-      *,
-      warm_start=None,
-      constraints=(),
-  ):
-    potentials = _extract_potentials(warm_start, domain, loss_fn.cliques)
-    optimizer = optax.lbfgs(
-        memory_size=1,
-        linesearch=optax.scale_by_zoom_linesearch(128, max_learning_rate=1),
-    )
-    opt_state = optimizer.init(potentials)  # pyrefly: ignore[bad-argument-type]
-    return LBFGSState(potentials, opt_state)
-
-  def _step(self, state, loss_fn, known_total, constraints=()):
-    marginal_oracle = self._oracle(
-        loss_fn.cliques, state.potentials.domain, constraints=constraints
-    )
-    optimizer = optax.lbfgs(
-        memory_size=1,
-        linesearch=optax.scale_by_zoom_linesearch(128, max_learning_rate=1),
-    )
-
-    def theta_loss(theta):
-      return loss_fn(marginal_oracle(theta, known_total))
-
-    loss, grad = jax.value_and_grad(theta_loss)(state.potentials)
-    updates, opt_state = optimizer.update(
-        grad,
-        state.opt_state,
-        state.potentials,
-        value=loss,
-        grad=grad,
-        value_fn=theta_loss,
-    )
-    potentials = optax.apply_updates(state.potentials, updates)
-    return LBFGSState(potentials, opt_state)  # pyrefly: ignore[bad-argument-type]
-
-  def _callback_value(self, state, known_total, constraints=()):
-    # Unlike MD/DA/IG, LBFGSState stores only potentials (not marginals)
-    # to avoid an extra oracle call on every step.  Marginals are
-    # recomputed here on-demand since callbacks fire only every
-    # CALLBACK_EVERY steps.
-    marginal_oracle = self._oracle(
-        state.potentials.cliques,
-        state.potentials.domain,
-        constraints=constraints,
-    )
-    return marginal_oracle(state.potentials, known_total)
-
-  def _finalize(self, state, known_total, constraints=()):
-    marginal_oracle = self._oracle(
-        state.potentials.cliques,
-        state.potentials.domain,
-        constraints=constraints,
-    )
-    marginals = marginal_oracle(state.potentials, known_total)
-    return MarkovRandomField(
-        potentials=state.potentials,
-        marginals=marginals,
-        total=known_total,
-        constraints=constraints,
     )
 
 
