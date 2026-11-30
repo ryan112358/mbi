@@ -407,45 +407,64 @@ class TestMarginalOracles(unittest.TestCase):
                 self.assertFalse(d1 <= d2, f"Nested factors passed: {domains}")
 
 
+def _factored_k4(shape):
+  dom = Domain(["a", "b", "c", "d"], shape)
+  cliques = tuple(itertools.combinations(dom.attributes, 2))
+  return dom, cliques
+
+
+def _factored_chain(num_nodes, card):
+  # Each adjacent triple forms a factored 3-way super-clique of size card**3.
+  attrs = [f"x{i}" for i in range(num_nodes + 2)]
+  dom = Domain(attrs, [card] * len(attrs))
+  cliques = []
+  for i in range(num_nodes):
+    a, b, c = attrs[i], attrs[i + 1], attrs[i + 2]
+    cliques.extend([(a, b), (b, c), (a, c)])
+  return dom, tuple(dict.fromkeys(cliques))
+
+
+_DENSE_200M = (Domain(["a", "b", "c"], [500, 500, 800]), (("a", "b", "c"),))
+_FACTORED_1M = _factored_k4([10, 100, 100, 10])
+_FACTORED_10M = _factored_k4([100, 100, 100, 10])
+_FACTORED_50M = _factored_k4([100, 100, 100, 50])
+_FACTORED_100M = _factored_k4([100, 100, 100, 100])
+_FACTORED_40X3M = _factored_chain(40, 150)
+_FACTORED_25X5M = _factored_chain(25, 171)
+
+
+_SHAFER = message_passing_shafer_shenoy
+_HUGIN = message_passing_hugin
+_IMPLICIT = message_passing_implicit
+_SHARDED = marginal_oracles._message_passing_sharded
+
+
 class TestDefaultOracle(unittest.TestCase):
 
-  def test_cpu_returns_shafer_shenoy(self):
-    oracle = marginal_oracles.default_oracle(backend="cpu")
-    self.assertIs(oracle, message_passing_shafer_shenoy)
-
-  def test_gpu_small_returns_shafer_shenoy(self):
-    cliques = (("a", "b"), ("b", "c"), ("c", "d"))
-    oracle = marginal_oracles.default_oracle(cliques, _DOMAIN, backend="gpu")
-    self.assertIs(oracle, message_passing_shafer_shenoy)
-
-  def test_gpu_moderate_returns_shafer_shenoy(self):
-    """1M clique no longer triggers implicit (old threshold)."""
-    domain = Domain(["a", "b", "c"], [100, 100, 100])
-    cliques = (("a", "b", "c"),)
-    oracle = marginal_oracles.default_oracle(cliques, domain, backend="gpu")
-    self.assertIs(oracle, message_passing_shafer_shenoy)
-
-  def test_gpu_huge_few_nodes_returns_implicit(self):
-    """Huge SCs (>50M) with few JT nodes -> implicit (data movement)."""
-    # 3 attrs with card ~370 each -> single 3-way clique ~ 50.6M entries.
-    domain = Domain(["a", "b", "c"], [370, 370, 370])
-    cliques = (("a", "b", "c"),)
-    oracle = marginal_oracles.default_oracle(cliques, domain, backend="gpu")
-    self.assertIs(oracle, message_passing_implicit)
-
-  def test_gpu_huge_many_nodes_returns_shafer_shenoy(self):
-    """Huge SCs but many JT nodes -> SS (kernel fusion advantage)."""
-    # 40 attrs in a chain, card=100 each, bw=2 -> max SC=1M, 39 nodes.
-    attrs = [f"x{i}" for i in range(40)]
-    domain = Domain(attrs, [100] * 40)
-    cliques = tuple((attrs[i], attrs[i + 1], attrs[i + 2]) for i in range(38))
-    oracle = marginal_oracles.default_oracle(cliques, domain, backend="gpu")
-    # Max SC = 100^3 = 1M < 50M, many nodes -> SS.
-    self.assertIs(oracle, message_passing_shafer_shenoy)
-
-  def test_gpu_no_cliques_returns_shafer_shenoy(self):
-    oracle = marginal_oracles.default_oracle(backend="gpu")
-    self.assertIs(oracle, message_passing_shafer_shenoy)
+  @parameterized.expand([
+      ("no_cliques_cpu", None, "cpu", 1, True, _SHAFER),
+      ("no_cliques_gpu_free", None, "gpu", 1, False, _HUGIN),
+      ("empty_cliques", (_DOMAIN, ()), "gpu", 4, True, _SHAFER),
+      ("small_multi_gpu", _FACTORED_1M, "gpu", 8, True, _SHAFER),
+      ("dense_gpu_single", _DENSE_200M, "gpu", 1, True, _SHAFER),
+      ("dense_gpu_multi", _DENSE_200M, "gpu", 8, True, _SHAFER),
+      ("dense_cpu_single", _DENSE_200M, "cpu", 1, True, _SHAFER),
+      ("factored_10m_cpu", _FACTORED_10M, "cpu", 1, True, _IMPLICIT),
+      ("factored_50m_gpu", _FACTORED_50M, "gpu", 1, True, _SHAFER),
+      ("factored_100m_gpu", _FACTORED_100M, "gpu", 1, True, _IMPLICIT),
+      ("factored_40x3m_gpu", _FACTORED_40X3M, "gpu", 1, True, _IMPLICIT),
+      ("factored_10m_multi", _FACTORED_10M, "gpu", 8, True, _SHARDED),
+      ("factored_25x5m_multi", _FACTORED_25X5M, "gpu", 8, True, _IMPLICIT),
+  ])
+  def test_routing(
+      self, _name, graph, backend, devices, has_constraints, expected
+  ):
+    domain, cliques = graph if graph is not None else (None, None)
+    with mock.patch.object(jax, "device_count", return_value=devices):
+      oracle = marginal_oracles.default_oracle(
+          cliques, domain, backend=backend, has_constraints=has_constraints
+      )
+    self.assertIs(oracle, expected)
 
   @parameterized.expand([(cs,) for cs in _CLIQUE_SETS])
   def test_correctness(self, cliques):
