@@ -344,6 +344,62 @@ class TestPlanSequentialAxesAndValidation(unittest.TestCase):
     peeled = _plan_sequential_axes("abc,bcd,cde,ade->ae", shapes, 10**6)
     self.assertEqual(peeled, "abc")
 
+  @parameterized.expand([
+      ("identity", "abcd->abcd", [(100, 100, 100, 200)]),
+      ("reduce", "abcd->ab", [(100, 100, 100, 200)]),
+      ("with_scalar", "abcd,->abcd", [(100, 100, 100, 200), ()]),
+  ])
+  def test_single_operand_never_peels(self, _name, formula, shapes):
+    for broadcast_dot in (False, True):
+      peeled = _plan_sequential_axes(
+          formula, shapes, 1000, broadcast_dot=broadcast_dot
+      )
+      self.assertEqual(peeled, "")
+
+  @parameterized.expand([
+      ("matmul", "ij,jk->ik", [(100, 100)] * 2, 50_000, "", "i"),
+      ("bmm", "bij,bjk->bik", [(10, 100, 100)] * 2, 500_000, "", "bi"),
+      ("unary_pre", "abd,bc->c", [(5, 10, 5), (10, 20)], 300, "", ""),
+  ])
+  def test_broadcast_dot_accounts_for_4d_intermediate(
+      self, _name, formula, shapes, budget, expected_matmul, expected_bcast
+  ):
+    self.assertEqual(
+        _plan_sequential_axes(formula, shapes, budget), expected_matmul
+    )
+    self.assertEqual(
+        _plan_sequential_axes(formula, shapes, budget, broadcast_dot=True),
+        expected_bcast,
+    )
+
+  def test_einsum_wires_broadcast_dot(self):
+    x = jnp.ones((4, 4))
+    y = jnp.ones((4, 4))
+    calls = []
+
+    def spy(*args, **kwargs):
+      calls.append(kwargs["broadcast_dot"])
+      return _plan_sequential_axes(*args, **kwargs)
+
+    with mock.patch("mbi.einsum._plan_sequential_axes", side_effect=spy):
+      einsum("ij,jk->ik", x, y, max_intermediate_gb=1e-6)
+      einsum(
+          "ij,jk->ik",
+          x,
+          y,
+          semiring=Semiring.LOG_SUM_EXP,
+          max_intermediate_gb=1e-6,
+      )
+      einsum(
+          "ij,jk->ik",
+          x,
+          y,
+          semiring=Semiring.LOG_SUM_EXP,
+          exp_matmul=True,
+          max_intermediate_gb=1e-6,
+      )
+    self.assertEqual(calls, [False, True, False])
+
   def test_invalid_formula_raises(self):
     x = jnp.ones((2, 2))
     with self.assertRaises(ValueError):
