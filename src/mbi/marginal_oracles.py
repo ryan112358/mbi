@@ -290,21 +290,16 @@ def _merge_subset_factors(
   return list(merged.values())
 
 
-def _implicit_messages(
+def _implicit_beliefs(
     potentials: CliqueVector,
     jtree: nx.Graph | None,
     semiring: Semiring,
     max_intermediate_gb: float | None,
     exp_matmul: bool,
     sharded: bool,
-) -> tuple[
-    dict[tuple[Clique, Clique], Factor],
-    dict[Clique, list[Factor]],
-    list[Clique],
-    dict[Clique, list[Clique]],
-]:
-  # Compute directed junction-tree separator messages without materializing
-  # super-clique tables, returning the grouped potentials for belief recovery.
+) -> dict[Clique, list[Factor]]:
+  # Pass implicit separator messages on the junction tree and return each
+  # super-clique's merged local potentials plus incoming messages.
   domain, cliques = potentials.active_domain, potentials.cliques
   if jtree is None:
     jtree = junction_tree.make_junction_tree(domain, cliques, connected=True)[0]
@@ -312,7 +307,6 @@ def _implicit_messages(
   maximal_cliques = junction_tree.maximal_cliques(jtree)
 
   mapping = clique_mapping(maximal_cliques, cliques, domain=domain)
-  inverse_mapping: dict[Clique, list[Clique]] = collections.defaultdict(list)
   incoming_messages: dict[
       tuple[Clique, Clique], list[tuple[Clique, Clique]]
   ] = collections.defaultdict(list)
@@ -320,7 +314,6 @@ def _implicit_messages(
 
   for cl in cliques:
     potential_mapping[mapping[cl]].append(potentials[cl])
-    inverse_mapping[mapping[cl]].append(cl)
 
   for cl in maximal_cliques:
     potential_mapping[cl] = _merge_subset_factors(potential_mapping[cl], domain)
@@ -352,7 +345,14 @@ def _implicit_messages(
 
     messages[(i, j)] = contract_fn(inputs, shared)
 
-  return messages, potential_mapping, maximal_cliques, inverse_mapping
+  beliefs: dict[Clique, list[Factor]] = {}
+  for cl in maximal_cliques:
+    input_potentials = potential_mapping[cl]
+    input_messages = [val for key, val in messages.items() if key[1] == cl]
+    beliefs[cl] = _merge_subset_factors(
+        input_potentials + input_messages, domain
+    )
+  return beliefs
 
 
 @jax.jit(
@@ -364,7 +364,7 @@ def _implicit_messages(
         "sharded",
     ]
 )
-def compute_messages(
+def factored_beliefs(
     potentials: CliqueVector,
     jtree: nx.Graph | None = None,
     *,
@@ -373,8 +373,12 @@ def compute_messages(
     max_intermediate_gb: float | None = 1.0,
     exp_matmul: bool = False,
     sharded: bool = False,
-) -> dict[tuple[Clique, Clique], Factor]:
-  """Computes directed junction-tree separator messages via implicit contraction.
+) -> dict[Clique, list[Factor]]:
+  """Computes factored log-space super-clique beliefs via implicit message passing.
+
+  Each maximal clique maps to a list of log-space ``Factor`` objects whose
+  product represents the calibrated super-clique belief. Any query over a
+  subset of a maximal clique can be evaluated via ``contract(beliefs[mc], dom)``.
 
   Args:
       potentials: Potentials of a graphical model.
@@ -389,10 +393,9 @@ def compute_messages(
   potentials = fold_constraints(potentials, constraints)
   if not potentials.cliques:
     return {}
-  messages, _, _, _ = _implicit_messages(
+  return _implicit_beliefs(
       potentials, jtree, semiring, max_intermediate_gb, exp_matmul, sharded
   )
-  return messages
 
 
 @jax.jit(
@@ -437,11 +440,10 @@ def message_passing_implicit(
     return CliqueVector(potentials.domain, [], {})
 
   domain = potentials.active_domain
-  messages, potential_mapping, maximal_cliques, inverse_mapping = (
-      _implicit_messages(
-          potentials, jtree, semiring, max_intermediate_gb, exp_matmul, sharded
-      )
+  clique_factors = _implicit_beliefs(
+      potentials, jtree, semiring, max_intermediate_gb, exp_matmul, sharded
   )
+  mapping = clique_mapping(list(clique_factors), input_cliques, domain=domain)
   contract_fn = functools.partial(
       contract,
       semiring=semiring,
@@ -450,15 +452,10 @@ def message_passing_implicit(
       sharded=sharded,
   )
 
-  beliefs = {}
-  for cl in maximal_cliques:
-    input_potentials = potential_mapping[cl]
-    input_messages = [val for key, val in messages.items() if key[1] == cl]
-    inputs = _merge_subset_factors(input_potentials + input_messages, domain)
-    for cl2 in inverse_mapping[cl]:
-      if cl2 in input_cliques:
-        beliefs[cl2] = contract_fn(inputs, domain.project(cl2))
-
+  beliefs = {
+      cl: contract_fn(clique_factors[mapping[cl]], domain.project(cl))
+      for cl in input_cliques
+  }
   beliefs = CliqueVector(potentials.domain, input_cliques, beliefs)
   if total is None and semiring == Semiring.LOG_SUM_EXP:
     unused = potentials.domain.invert(domain.attributes)

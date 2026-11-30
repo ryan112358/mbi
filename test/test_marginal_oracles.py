@@ -411,35 +411,30 @@ class TestMarginalOracles(unittest.TestCase):
       ("max_plus", Semiring.MAX_PLUS, False),
       ("sharded", Semiring.LOG_SUM_EXP, True),
   ])
-  def test_compute_messages_and_contract(self, _name, semiring, sharded):
+  def test_factored_beliefs_and_contract(self, _name, semiring, sharded):
     empty = CliqueVector(_DOMAIN, [], {})
-    self.assertEqual(marginal_oracles.compute_messages(empty), {})
+    self.assertEqual(marginal_oracles.factored_beliefs(empty), {})
 
-    cliques = [("a", "b"), ("b", "c"), ("a", "c"), ("b", "d")]
+    # Include separator clique ("b",) shared by multiple super-cliques to verify
+    # every containing super-clique yields the same calibrated belief.
+    cliques = [("b",), ("a", "b"), ("b", "c"), ("a", "c"), ("b", "d")]
     theta = CliqueVector.random(_DOMAIN, cliques)
-    jtree = marginal_oracles.junction_tree.make_junction_tree(
-        _DOMAIN, cliques, connected=True
-    )[0]
-    messages = marginal_oracles.compute_messages(
-        theta, jtree=jtree, semiring=semiring, sharded=sharded
-    )
-    max_cliques = marginal_oracles.junction_tree.maximal_cliques(jtree)
-    mapping = marginal_oracles.clique_mapping(
-        max_cliques, cliques, domain=_DOMAIN
+    beliefs = marginal_oracles.factored_beliefs(
+        theta, semiring=semiring, sharded=sharded
     )
     expected = marginal_oracles.brute_force_marginals(
         theta, None, semiring=semiring
     )
     for cl in cliques:
-      mc = mapping[cl]
-      pots = [theta[c] for c in cliques if mapping[c] == mc]
-      incoming = [m for (_, dst), m in messages.items() if dst == mc]
-      belief = marginal_oracles.contract(
-          pots + incoming, _DOMAIN.project(cl), semiring=semiring
-      )
-      np.testing.assert_allclose(
-          belief.datavector(), expected[cl].datavector(), atol=1e-5
-      )
+      containing = [mc for mc in beliefs if set(cl) <= set(mc)]
+      self.assertTrue(containing)
+      for mc in containing:
+        belief = marginal_oracles.contract(
+            beliefs[mc], _DOMAIN.project(cl), semiring=semiring
+        )
+        np.testing.assert_allclose(
+            belief.datavector(), expected[cl].datavector(), atol=1e-5
+        )
 
 
 def _factored_k4(shape):
