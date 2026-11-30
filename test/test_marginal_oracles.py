@@ -384,8 +384,9 @@ class TestMarginalOracles(unittest.TestCase):
       seen_domains.append([frozenset(f.domain.attributes) for f in factors])
       return real_contract(factors, target_dom, *args, **kwargs)
 
-    # Clear JIT cache so the spy wraps tracing for each semiring.
+    # Clear JIT caches so the spy wraps tracing for each semiring.
     message_passing_implicit.clear_cache()
+    marginal_oracles.factored_beliefs.clear_cache()
     with mock.patch.object(
         marginal_oracles, "contract", side_effect=recording_contract
     ):

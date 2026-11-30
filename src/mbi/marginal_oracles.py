@@ -290,16 +290,45 @@ def _merge_subset_factors(
   return list(merged.values())
 
 
-def _implicit_beliefs(
+@jax.jit(
+    static_argnames=[
+        "jtree",
+        "semiring",
+        "max_intermediate_gb",
+        "exp_matmul",
+        "sharded",
+    ]
+)
+def factored_beliefs(
     potentials: CliqueVector,
-    jtree: nx.Graph | None,
-    semiring: Semiring,
-    max_intermediate_gb: float | None,
-    exp_matmul: bool,
-    sharded: bool,
+    jtree: nx.Graph | None = None,
+    *,
+    constraints: Sequence[Constraint] = (),
+    semiring: Semiring = Semiring.LOG_SUM_EXP,
+    max_intermediate_gb: float | None = 1.0,
+    exp_matmul: bool = False,
+    sharded: bool = False,
 ) -> dict[Clique, list[Factor]]:
-  # Pass implicit separator messages on the junction tree and return each
-  # super-clique's merged local potentials plus incoming messages.
+  """Computes factored log-space super-clique beliefs via implicit message passing.
+
+  Each maximal clique maps to a list of log-space ``Factor`` objects whose
+  product represents the calibrated super-clique belief. Any query over a
+  subset of a maximal clique can be evaluated via ``contract(beliefs[mc], dom)``.
+
+  Args:
+      potentials: Potentials of a graphical model.
+      jtree: Pre-computed junction tree (optional).
+      constraints: Structural constraints folded into potentials before
+          inference.
+      semiring: Either ``Semiring.LOG_SUM_EXP`` (default) or ``Semiring.MAX_PLUS``.
+      max_intermediate_gb: Optional GB budget per intermediate tensor.
+      exp_matmul: If True, accelerate contractions via balanced exp matmuls.
+      sharded: If True, shard contractions across all JAX devices.
+  """
+  potentials = fold_constraints(potentials, constraints)
+  if not potentials.cliques:
+    return {}
+
   domain, cliques = potentials.active_domain, potentials.cliques
   if jtree is None:
     jtree = junction_tree.make_junction_tree(domain, cliques, connected=True)[0]
@@ -364,49 +393,6 @@ def _implicit_beliefs(
         "sharded",
     ]
 )
-def factored_beliefs(
-    potentials: CliqueVector,
-    jtree: nx.Graph | None = None,
-    *,
-    constraints: Sequence[Constraint] = (),
-    semiring: Semiring = Semiring.LOG_SUM_EXP,
-    max_intermediate_gb: float | None = 1.0,
-    exp_matmul: bool = False,
-    sharded: bool = False,
-) -> dict[Clique, list[Factor]]:
-  """Computes factored log-space super-clique beliefs via implicit message passing.
-
-  Each maximal clique maps to a list of log-space ``Factor`` objects whose
-  product represents the calibrated super-clique belief. Any query over a
-  subset of a maximal clique can be evaluated via ``contract(beliefs[mc], dom)``.
-
-  Args:
-      potentials: Potentials of a graphical model.
-      jtree: Pre-computed junction tree (optional).
-      constraints: Structural constraints folded into potentials before
-          inference.
-      semiring: Either ``Semiring.LOG_SUM_EXP`` (default) or ``Semiring.MAX_PLUS``.
-      max_intermediate_gb: Optional GB budget per intermediate tensor.
-      exp_matmul: If True, accelerate contractions via balanced exp matmuls.
-      sharded: If True, shard contractions across all JAX devices.
-  """
-  potentials = fold_constraints(potentials, constraints)
-  if not potentials.cliques:
-    return {}
-  return _implicit_beliefs(
-      potentials, jtree, semiring, max_intermediate_gb, exp_matmul, sharded
-  )
-
-
-@jax.jit(
-    static_argnames=[
-        "jtree",
-        "semiring",
-        "max_intermediate_gb",
-        "exp_matmul",
-        "sharded",
-    ]
-)
 def message_passing_implicit(
     potentials: CliqueVector,
     total: jax.Array | float | None = 1.0,
@@ -440,8 +426,13 @@ def message_passing_implicit(
     return CliqueVector(potentials.domain, [], {})
 
   domain = potentials.active_domain
-  clique_factors = _implicit_beliefs(
-      potentials, jtree, semiring, max_intermediate_gb, exp_matmul, sharded
+  clique_factors = factored_beliefs(
+      potentials,
+      jtree=jtree,
+      semiring=semiring,
+      max_intermediate_gb=max_intermediate_gb,
+      exp_matmul=exp_matmul,
+      sharded=sharded,
   )
   mapping = clique_mapping(list(clique_factors), input_cliques, domain=domain)
   contract_fn = functools.partial(
