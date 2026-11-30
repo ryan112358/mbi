@@ -260,8 +260,13 @@ def einsum(
     max_elements = max(1, int(max_intermediate_gb * 1e9) // itemsize)
     plan_opt = optimize if isinstance(optimize, (str, bool)) else "auto"
     shapes = [jnp.shape(x) for x in operands]
+    broadcast_dot = semiring != Semiring.STANDARD and not exp_matmul
     sequential = _plan_sequential_axes(
-        subscripts, shapes, max_elements, optimize=plan_opt
+        subscripts,
+        shapes,
+        max_elements,
+        optimize=plan_opt,
+        broadcast_dot=broadcast_dot,
     )
     inner = functools.partial(
         einsum,
@@ -528,6 +533,7 @@ def _plan_sequential_axes(
     max_intermediate_elements: int,
     *,
     optimize: str | bool = "auto",
+    broadcast_dot: bool = False,
 ) -> str:
   """Plans sequential axes to keep the largest einsum intermediate within budget."""
   # Greedily peel the smallest axis belonging to the largest tensor in the
@@ -541,18 +547,25 @@ def _plan_sequential_axes(
 
   while True:
     non_empty = [t for t in in_terms if t]
+    if len(non_empty) < 2:
+      break
+    clean_formula = ",".join(non_empty) + "->" + out_str
+    # Zero-stride views avoid allocating arrays while satisfying ArrayLike.
+    views = [
+        np.broadcast_to(np.float32(0), tuple(sizes[c] for c in t))
+        for t in non_empty
+    ]
+    _, info = jnp.einsum_path(clean_formula, *views, optimize=optimize)
     all_terms = non_empty + [out_str]
-    if len(non_empty) >= 2:
-      clean_formula = ",".join(non_empty) + "->" + out_str
-      # Zero-stride views avoid allocating arrays while satisfying ArrayLike.
-      views = [
-          np.broadcast_to(np.float32(0), tuple(sizes[c] for c in t))
-          for t in non_empty
-      ]
-      _, info = jnp.einsum_path(clean_formula, *views, optimize=optimize)
-      all_terms += [
-          step.split("->")[1] for _, _, step, _, _ in info.contraction_list
-      ]
+    for _, _, step, _, _ in info.contraction_list:
+      lhs_str, step_out = step.split("->")
+      all_terms.append(step_out)
+      step_inputs = lhs_str.split(",")
+      if broadcast_dot and len(step_inputs) == 2:
+        lhs, rhs = step_inputs
+        # _semiring_dot_general broadcasts lhs and rhs onto (B, M, N, K).
+        contracted = [c for c in set(lhs) & set(rhs) if c not in step_out]
+        all_terms.append(step_out + "".join(contracted))
 
     peak = max(all_terms, key=_size)
     if _size(peak) <= max_intermediate_elements:
