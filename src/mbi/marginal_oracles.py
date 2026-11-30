@@ -435,56 +435,28 @@ def message_passing_implicit(
 message_passing_stable = message_passing_hugin
 
 
+_message_passing_sharded = functools.partial(
+    message_passing_implicit, sharded=True
+)
+
+
 def default_oracle(
     cliques: Sequence[Clique] | None = None,
     domain: Domain | None = None,
     backend: str | None = None,
     has_constraints: bool = True,
 ) -> MarginalOracle:
-  """Select the best oracle for the given setting.
+  """Select the recommended marginal oracle for the given backend and graph.
 
-  Chooses based on hardware backend, clique structure, and whether the
-  potentials may contain ``-inf`` entries:
-
-  - **CPU**: ``message_passing_shafer_shenoy`` (has_constraints=True) or
-    ``message_passing_hugin`` (has_constraints=False). Implicit is not used on
-    CPU because the XLA compiler is less effective there.
-  - **GPU/TPU, memory-limited**: ``message_passing_implicit`` when the total
-    beliefs memory would exceed ~40% of estimated device HBM.  Implicit
-    keeps factors in their original low-dimensional form and only
-    materializes one super-clique at a time, using orders of magnitude
-    less memory than Hugin/SS which materialize all super-clique arrays
-    simultaneously.
-  - **GPU/TPU, huge but few super-cliques**: ``message_passing_implicit``
-    when individual super-cliques exceed 50M entries but there are fewer
-    than 30 nodes.  With few messages, implicit moves less data per
-    message by contracting small input factors rather than operating on
-    huge belief arrays.
-  - **GPU/TPU, has_constraints=True** (default):
-    ``message_passing_shafer_shenoy`` (numerically robust).
-  - **GPU/TPU, has_constraints=False**: ``message_passing_hugin`` (faster when
-    ``-inf`` is absent).
-
-  The heuristic is based on systematic A100 benchmarks across varied
-  graph structures (cardinality 4-256, bandwidth 1-3, 32-256 attributes).
-  When super-cliques are large but the junction tree has many nodes, Hugin
-  and Shafer-Shenoy outperform implicit by 30-40% because their uniform
-  add/logsumexp kernel pattern fuses better in XLA over many sequential
-  messages.  Implicit only wins when individual super-cliques are very
-  large (>50M entries) and the tree is small (<30 nodes), or when
-  Hugin/SS would exceed device memory.
+  Routes large factored graphs to ``message_passing_implicit`` (sharded when
+  multiple JAX devices are available), and small or dense graphs to
+  ``message_passing_shafer_shenoy`` or ``message_passing_hugin``.
 
   Args:
-      cliques: Cliques of the graphical model. Used to estimate max clique
-          size when ``domain`` is also provided.
-      domain: Domain of the graphical model. Used with ``cliques`` to
-          estimate max clique size.
-      backend: JAX backend string ('cpu', 'gpu', 'tpu'). If None, uses
-          ``jax.default_backend()``.
-      has_constraints: Whether potentials may contain ``-inf`` entries (e.g. from
-          deterministic constraints or structural zeros). When True
-          (default), Shafer-Shenoy is preferred for numerical robustness.
-          When False, Hugin may be used for better performance.
+      cliques: Cliques of the graphical model.
+      domain: Domain of the graphical model.
+      backend: JAX backend string ('cpu', 'gpu', 'tpu'), or None for default.
+      has_constraints: Whether potentials may contain ``-inf`` entries.
 
   Returns:
       A callable satisfying the ``MarginalOracle`` protocol.
@@ -497,38 +469,25 @@ def default_oracle(
   if backend is None:
     backend = jax.default_backend()
 
-  # CPU: SS or Hugin always (XLA compiler less effective on CPU).
-  if backend == "cpu":
-    if has_constraints:
-      return message_passing_shafer_shenoy
-    return message_passing_hugin
-
-  # GPU/TPU: consider memory pressure and per-message data movement.
-  if cliques is not None and domain is not None:
+  if cliques and domain is not None:
     jtree = junction_tree.make_junction_tree(domain, cliques)[0]
     max_cliques = junction_tree.maximal_cliques(jtree)
-    sc_sizes = [domain.project(cl).size() for cl in max_cliques]
-    max_size = max(sc_sizes)
-    num_nodes = len(max_cliques)
+    sc_sizes = [domain.size(cl) for cl in max_cliques]
+    input_sizes = [domain.size(cl) for cl in cliques]
+    total_cells = sum(sc_sizes)
+    max_size = max(sc_sizes, default=0)
+    # Require >= 2x super-clique expansion so dense graphs stay on explicit BP.
+    is_factored = total_cells >= 2 * sum(input_sizes)
 
-    # Estimate total beliefs memory for Hugin/SS (4 bytes per float32).
-    total_beliefs_bytes = sum(sc_sizes) * 4
+    if jax.device_count() > 1 and is_factored and max_size >= 10_000_000:
+      return _message_passing_sharded
 
-    # Memory-limited: use implicit to avoid OOM.  The 40% threshold
-    # leaves room for messages, temporaries, and JAX runtime overhead.
-    # Estimate 80 GB for A100; could be refined per device.
-    estimated_hbm = 80e9
-    if total_beliefs_bytes > estimated_hbm * 0.4:
+    if is_factored and (
+        total_cells >= 100_000_000
+        or (backend == "cpu" and max_size >= 10_000_000)
+    ):
       return message_passing_implicit
 
-    # Few large super-cliques: implicit wins on data movement.
-    # With <30 SC nodes there are few messages, so kernel launch overhead
-    # is negligible, and implicit contracts small input factors instead
-    # of operating on huge belief arrays.
-    if max_size >= 50_000_000 and num_nodes < 30:
-      return message_passing_implicit
-
-  # GPU/TPU with moderate cliques: SS for constraints, Hugin otherwise.
   if has_constraints:
     return message_passing_shafer_shenoy
   return message_passing_hugin
