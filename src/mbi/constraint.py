@@ -2,7 +2,7 @@
 
 Provides the :class:`Constraint` dataclass for declaring which combinations of
 attribute values are valid (or invalid) in a dataset domain.  Constraints can
-be folded into graphical model potentials via :meth:`Constraint.as_potential`.
+be folded into graphical model potentials via :func:`fold_constraints`.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from .clique_vector import CliqueVector
 from .domain import Attribute
 from .domain import Domain
 from .factor import Factor
@@ -103,6 +104,27 @@ class Constraint:
       idx = tuple(invalid[:, i] for i in range(invalid.shape[1]))
       values = jnp.zeros(self.domain.shape).at[idx].set(-jnp.inf)
     return Factor(self.domain, values)
+
+
+def fold_constraints(
+    potentials: CliqueVector,
+    constraints: Sequence[Constraint],
+) -> CliqueVector:
+  """Folds structural constraints into potentials as -inf/0 log-space factors."""
+  if not constraints:
+    return potentials
+  domain = potentials.domain
+  cliques = list(potentials.cliques)
+  arrays = {cl: potentials[cl] for cl in cliques}
+  for c in constraints:
+    cl = domain.canonical(c.clique)
+    factor = c.potential
+    if cl in arrays:
+      arrays[cl] = arrays[cl] + factor
+    else:
+      cliques.append(cl)
+      arrays[cl] = factor
+  return CliqueVector(domain, cliques, arrays)
 
 
 def relax_constraints(

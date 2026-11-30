@@ -573,7 +573,7 @@ def implicit(
         incoming_messages[msg].append(msg2)
 
   contract = functools.partial(
-      marginal_oracles._contract,
+      marginal_oracles.contract,
       max_intermediate_gb=max_intermediate_gb,
       exp_matmul=exp_matmul,
       sharded=sharded,

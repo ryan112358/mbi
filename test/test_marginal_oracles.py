@@ -378,7 +378,7 @@ class TestMarginalOracles(unittest.TestCase):
     ]
     theta = CliqueVector.random(dom, cliques)
     seen_domains = []
-    real_contract = marginal_oracles._contract
+    real_contract = marginal_oracles.contract
 
     def recording_contract(factors, target_dom, *args, **kwargs):
       seen_domains.append([frozenset(f.domain.attributes) for f in factors])
@@ -387,7 +387,7 @@ class TestMarginalOracles(unittest.TestCase):
     # Clear JIT cache so the spy wraps tracing for each semiring.
     message_passing_implicit.clear_cache()
     with mock.patch.object(
-        marginal_oracles, "_contract", side_effect=recording_contract
+        marginal_oracles, "contract", side_effect=recording_contract
     ):
       for sr in (Semiring.LOG_SUM_EXP, Semiring.MAX_PLUS):
         seen_domains.clear()
@@ -405,6 +405,41 @@ class TestMarginalOracles(unittest.TestCase):
             for j, d2 in enumerate(domains):
               if i != j:
                 self.assertFalse(d1 <= d2, f"Nested factors passed: {domains}")
+
+  @parameterized.expand([
+      ("logsumexp", Semiring.LOG_SUM_EXP, False),
+      ("max_plus", Semiring.MAX_PLUS, False),
+      ("sharded", Semiring.LOG_SUM_EXP, True),
+  ])
+  def test_compute_messages_and_contract(self, _name, semiring, sharded):
+    empty = CliqueVector(_DOMAIN, [], {})
+    self.assertEqual(marginal_oracles.compute_messages(empty), {})
+
+    cliques = [("a", "b"), ("b", "c"), ("a", "c"), ("b", "d")]
+    theta = CliqueVector.random(_DOMAIN, cliques)
+    jtree = marginal_oracles.junction_tree.make_junction_tree(
+        _DOMAIN, cliques, connected=True
+    )[0]
+    messages = marginal_oracles.compute_messages(
+        theta, jtree=jtree, semiring=semiring, sharded=sharded
+    )
+    max_cliques = marginal_oracles.junction_tree.maximal_cliques(jtree)
+    mapping = marginal_oracles.clique_mapping(
+        max_cliques, cliques, domain=_DOMAIN
+    )
+    expected = marginal_oracles.brute_force_marginals(
+        theta, None, semiring=semiring
+    )
+    for cl in cliques:
+      mc = mapping[cl]
+      pots = [theta[c] for c in cliques if mapping[c] == mc]
+      incoming = [m for (_, dst), m in messages.items() if dst == mc]
+      belief = marginal_oracles.contract(
+          pots + incoming, _DOMAIN.project(cl), semiring=semiring
+      )
+      np.testing.assert_allclose(
+          belief.datavector(), expected[cl].datavector(), atol=1e-5
+      )
 
 
 def _factored_k4(shape):

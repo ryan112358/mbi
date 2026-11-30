@@ -20,7 +20,7 @@ from .. import junction_tree, marginal_oracles
 from .._future import RobustFuture
 from ..clique_utils import Clique, clique_mapping
 from ..clique_vector import CliqueVector
-from ..constraint import Constraint
+from ..constraint import Constraint, fold_constraints
 from ..dataset import Dataset
 from ..domain import Attribute, Domain
 from ..factor import Factor
@@ -73,13 +73,11 @@ def precompile(
   plan = _build_plan(domain, cliques)
 
   def _compile_all():
-    # --- Compile message_passing_implicit (abstract, no execution) ---
+    # --- Compile compute_messages (abstract, no execution) ---
     abstract_potentials = CliqueVector.abstract(domain, cliques)
-    mp_compiled = marginal_oracles.message_passing_implicit.lower(
+    mp_compiled = marginal_oracles.compute_messages.lower(
         abstract_potentials,
-        1.0,
         jtree=plan.jtree,
-        return_messages=True,
         max_intermediate_gb=max_intermediate_gb,
         exp_matmul=exp_matmul,
         sharded=sharded,
@@ -102,7 +100,7 @@ def precompile(
     # `NamedSharding` that `synthetic_data` will pass at runtime.
     message_order = junction_tree.message_passing_order(plan.jtree)
     msg_map: dict[tuple, list[Factor]] = collections.defaultdict(list)
-    _, msg_shardings = mp_compiled.output_shardings
+    msg_shardings = mp_compiled.output_shardings
     for i, j in message_order:
       sep = domain.project([a for a in i if a in j])
       sharding = msg_shardings[(i, j)].values
@@ -179,9 +177,7 @@ def synthetic_data(
   # puts zero mass on forbidden cells.  Without this, generated records can
   # violate the constraints the model was fit under.
   if model.constraints:
-    potentials, _ = marginal_oracles._fold_constraints(
-        potentials, model.constraints
-    )
+    potentials = fold_constraints(potentials, model.constraints)
     # Constraint factors are weak-typed (built from Python -inf scalars),
     # but precompile()'s abstract factors are not.  Strip weak types so the
     # _generate_column JIT signatures match and the warmed cache is reused.
@@ -190,11 +186,9 @@ def synthetic_data(
 
   # Clique ordering in potentials must match the cliques passed to
   # precompile() for the JIT cache to hit (cliques are pytree metadata).
-  _, messages = marginal_oracles.message_passing_implicit(
+  messages = marginal_oracles.compute_messages(
       potentials,
-      1.0,
       jtree=plan.jtree,
-      return_messages=True,
       max_intermediate_gb=max_intermediate_gb,
       exp_matmul=exp_matmul,
       sharded=sharded,
@@ -279,7 +273,7 @@ class _GenerationPlan:
 def _plan_cliques(cliques, constraints, domain):
   """Model cliques plus any constraint cliques not already present.
 
-  Mirrors the clique construction in ``marginal_oracles._fold_constraints``
+  Mirrors the clique construction in ``constraint.fold_constraints``
   (which ``synthetic_data`` uses) so that ``precompile`` and ``synthetic_data``
   build the same junction tree and JIT signature.
   """
@@ -402,7 +396,7 @@ def _generate_column(
       and query_domain.size() <= _ROUND_CHUNK_CELLS
   )
   if use_dense:
-    marg = marginal_oracles._contract(
+    marg = marginal_oracles.contract(
         inputs,
         query_domain,
         max_intermediate_gb=max_intermediate_gb,
@@ -485,7 +479,7 @@ def _realized_marginals(
     sliced = [Factor.zeros(batch_dom)] + [
         _slice_factor(f, batch_p, chunk) for f in inputs
     ]
-    marg = marginal_oracles._contract(
+    marg = marginal_oracles.contract(
         sliced,
         batch_dom,
         max_intermediate_gb=max_intermediate_gb,

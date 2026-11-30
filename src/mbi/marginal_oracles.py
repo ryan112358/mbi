@@ -34,7 +34,7 @@ from . import einsum, junction_tree
 from ._future import RobustFuture
 from .clique_utils import Clique, clique_mapping, maximal_subset
 from .clique_vector import CliqueVector
-from .constraint import Constraint
+from .constraint import Constraint, fold_constraints
 from .domain import Attribute, Domain
 from .einsum import Semiring
 from .factor import Factor
@@ -87,23 +87,33 @@ class MarginalOracle(Protocol):
     """
 
 
-def _contract(
+def contract(
     factors: Sequence[Factor],
-    dom: Domain,
+    domain: Domain,
     semiring: Semiring = Semiring.LOG_SUM_EXP,
     *,
     max_intermediate_gb: float | None = 1.0,
     exp_matmul: bool = False,
     sharded: bool = False,
 ) -> Factor:
-  """Contracts log-space Factors onto dom via mbi.einsum.einsum."""
-  attrs = sorted(set.union(*(set(f.domain) for f in factors), set(dom)))
+  """Contracts log-space Factors onto domain via ``mbi.einsum.einsum``.
+
+  Args:
+      factors: Input log-space Factors to contract.
+      domain: Target Domain of the output Factor.
+      semiring: Semiring for combining and reducing factors.
+      max_intermediate_gb: Optional GB budget per intermediate tensor.
+      exp_matmul: If True, accelerate contractions via balanced exp matmuls.
+      sharded: If True, shard contractions across all JAX devices.
+  """
+  attrs = sorted(set.union(*(set(f.domain) for f in factors), set(domain)))
   mapping = dict(zip(attrs, _EINSUM_LETTERS))
 
   def _convert(d: Domain) -> str:
     return "".join(mapping[a] for a in d.attributes)
 
-  formula = ",".join(_convert(f.domain) for f in factors) + "->" + _convert(dom)
+  in_subscripts = ",".join(_convert(f.domain) for f in factors)
+  formula = f"{in_subscripts}->{_convert(domain)}"
   values = einsum.einsum(
       formula,
       *[f.values for f in factors],
@@ -114,34 +124,7 @@ def _contract(
       exp_matmul=exp_matmul,
       sharded=sharded,
   )
-  return Factor(dom, values)
-
-
-def _fold_constraints(
-    potentials: CliqueVector,
-    constraints: Sequence[Constraint],
-) -> tuple[CliqueVector, Sequence[Clique]]:
-  """Fold constraints into potentials as -inf/0 log-space factors.
-
-  Returns:
-      A tuple of (expanded_potentials, input_cliques) where input_cliques
-      are the original cliques before constraint factors were added.
-  """
-  input_cliques = potentials.cliques
-  if not constraints:
-    return potentials, input_cliques
-  domain = potentials.domain
-  cliques = list(input_cliques)
-  arrays = {cl: potentials[cl] for cl in cliques}
-  for c in constraints:
-    cl = domain.canonical(c.clique)
-    factor = c.potential
-    if cl in arrays:
-      arrays[cl] = arrays[cl] + factor
-    else:
-      cliques.append(cl)
-      arrays[cl] = factor
-  return CliqueVector(domain, cliques, arrays), input_cliques
+  return Factor(domain, values)
 
 
 def _finalize_beliefs(
@@ -165,16 +148,15 @@ def _finalize_beliefs(
   raise ValueError(f"Unsupported semiring for normalized beliefs: {semiring}.")
 
 
-@jax.jit(static_argnames=["jtree", "return_messages", "semiring"])
+@jax.jit(static_argnames=["jtree", "semiring"])
 def message_passing_hugin(
     potentials: CliqueVector,
     total: jax.Array | float | None = 1.0,
     jtree: nx.Graph | None = None,
     *,
     constraints: Sequence[Constraint] = (),
-    return_messages: bool = False,
     semiring: Semiring = Semiring.LOG_SUM_EXP,
-) -> CliqueVector | tuple[CliqueVector, dict]:
+) -> CliqueVector:
   """HUGIN message passing with belief subtraction.
 
   Expands potentials to super-cliques and uses belief subtraction for
@@ -184,11 +166,8 @@ def message_passing_hugin(
       potentials: Potentials of a graphical model.
       total: Normalization constant.
       jtree: Pre-computed junction tree (optional).
-      constraints: Structural constraints folded into potentials as
-          ``-inf``/``0`` factors before inference.
-      return_messages: If True, return ``(marginals, messages)`` where
-          *messages* is a dict mapping ``(clique_i, clique_j)`` to the
-          log-space message Factor sent from *i* to *j*.
+      constraints: Structural constraints folded into potentials before
+          inference.
       semiring: Either ``Semiring.LOG_SUM_EXP`` (default) or ``Semiring.MAX_PLUS``.
   """
   if constraints:
@@ -198,10 +177,10 @@ def message_passing_hugin(
         " message_passing_shafer_shenoy instead.",
         stacklevel=2,
     )
-  potentials, input_cliques = _fold_constraints(potentials, constraints)
-  if len(potentials.cliques) == 0:
-    result = CliqueVector(potentials.domain, [], {})
-    return (result, {}) if return_messages else result
+  input_cliques = potentials.cliques
+  potentials = fold_constraints(potentials, constraints)
+  if not potentials.cliques:
+    return CliqueVector(potentials.domain, [], {})
 
   domain, cliques = potentials.domain, potentials.cliques
 
@@ -223,20 +202,18 @@ def message_passing_hugin(
     messages[(i, j)] = tau.aggregate(semiring.reduce, sep)
     beliefs[j] = beliefs[j] + messages[(i, j)]
 
-  marginals = _finalize_beliefs(beliefs, input_cliques, total, semiring)
-  return (marginals, messages) if return_messages else marginals
+  return _finalize_beliefs(beliefs, input_cliques, total, semiring)
 
 
-@jax.jit(static_argnames=["jtree", "return_messages", "semiring"])
+@jax.jit(static_argnames=["jtree", "semiring"])
 def message_passing_shafer_shenoy(
     potentials: CliqueVector,
     total: jax.Array | float | None = 1.0,
     jtree: nx.Graph | None = None,
     *,
     constraints: Sequence[Constraint] = (),
-    return_messages: bool = False,
     semiring: Semiring = Semiring.LOG_SUM_EXP,
-) -> CliqueVector | tuple[CliqueVector, dict]:
+) -> CliqueVector:
   """Shafer-Shenoy message passing with neighbor collection.
 
   Expands potentials to super-cliques and collects messages from all
@@ -247,17 +224,14 @@ def message_passing_shafer_shenoy(
       potentials: Potentials of a graphical model.
       total: Normalization constant.
       jtree: Pre-computed junction tree (optional).
-      constraints: Structural constraints folded into potentials as
-          ``-inf``/``0`` factors before inference.
-      return_messages: If True, return ``(marginals, messages)`` where
-          *messages* is a dict mapping ``(clique_i, clique_j)`` to the
-          log-space message Factor sent from *i* to *j*.
+      constraints: Structural constraints folded into potentials before
+          inference.
       semiring: Either ``Semiring.LOG_SUM_EXP`` (default) or ``Semiring.MAX_PLUS``.
   """
-  potentials, input_cliques = _fold_constraints(potentials, constraints)
-  if len(potentials.cliques) == 0:
-    result = CliqueVector(potentials.domain, [], {})
-    return (result, {}) if return_messages else result
+  input_cliques = potentials.cliques
+  potentials = fold_constraints(potentials, constraints)
+  if not potentials.cliques:
+    return CliqueVector(potentials.domain, [], {})
 
   domain, cliques = potentials.domain, potentials.cliques
 
@@ -289,8 +263,7 @@ def message_passing_shafer_shenoy(
     beliefs[cl] = b
 
   beliefs = CliqueVector(potentials.domain, maximal_cliques, beliefs)
-  marginals = _finalize_beliefs(beliefs, input_cliques, total, semiring)
-  return (marginals, messages) if return_messages else marginals
+  return _finalize_beliefs(beliefs, input_cliques, total, semiring)
 
 
 def _merge_subset_factors(
@@ -317,65 +290,33 @@ def _merge_subset_factors(
   return list(merged.values())
 
 
-@jax.jit(
-    static_argnames=[
-        "jtree",
-        "return_messages",
-        "semiring",
-        "max_intermediate_gb",
-        "exp_matmul",
-        "sharded",
-    ]
-)
-def message_passing_implicit(
+def _implicit_messages(
     potentials: CliqueVector,
-    total: jax.Array | float | None = 1.0,
-    jtree: nx.Graph | None = None,
-    *,
-    constraints: Sequence[Constraint] = (),
-    return_messages: bool = False,
-    semiring: Semiring = Semiring.LOG_SUM_EXP,
-    max_intermediate_gb: float | None = 1.0,
-    exp_matmul: bool = False,
-    sharded: bool = False,
-) -> CliqueVector | tuple[CliqueVector, dict]:
-  """Implicit-factor message passing backed by ``mbi.einsum``.
-
-  Keeps potentials in their original factored form and contracts messages
-  via ``mbi.einsum.einsum`` without materializing super-clique tables.
-
-  Args:
-      potentials: Potentials of a graphical model.
-      total: Normalization constant.
-      jtree: Pre-computed junction tree (optional).
-      constraints: Structural constraints folded into potentials as
-          ``-inf``/``0`` factors before inference.
-      return_messages: If True, return ``(marginals, messages)`` where
-          *messages* is a dict mapping ``(clique_i, clique_j)`` to the
-          log-space message Factor sent from *i* to *j*.
-      semiring: Either ``Semiring.LOG_SUM_EXP`` (default) or ``Semiring.MAX_PLUS``.
-      max_intermediate_gb: Optional GB budget per intermediate tensor; scans
-          axes sequentially when exceeded (default: 1.0).
-      exp_matmul: If True (``Semiring.LOG_SUM_EXP`` only), accelerate matrix
-          contractions via balanced exp-space matmuls.
-      sharded: If True, shard contractions across all JAX devices.
-  """
-  potentials, input_cliques = _fold_constraints(potentials, constraints)
-  if len(potentials.cliques) == 0:
-    result = CliqueVector(potentials.domain, [], {})
-    return (result, {}) if return_messages else result
-
+    jtree: nx.Graph | None,
+    semiring: Semiring,
+    max_intermediate_gb: float | None,
+    exp_matmul: bool,
+    sharded: bool,
+) -> tuple[
+    dict[tuple[Clique, Clique], Factor],
+    dict[Clique, list[Factor]],
+    list[Clique],
+    dict[Clique, list[Clique]],
+]:
+  # Compute directed junction-tree separator messages without materializing
+  # super-clique tables, returning the grouped potentials for belief recovery.
   domain, cliques = potentials.active_domain, potentials.cliques
-
   if jtree is None:
     jtree = junction_tree.make_junction_tree(domain, cliques, connected=True)[0]
   message_order = junction_tree.message_passing_order(jtree)
   maximal_cliques = junction_tree.maximal_cliques(jtree)
 
   mapping = clique_mapping(maximal_cliques, cliques, domain=domain)
-  inverse_mapping = collections.defaultdict(list)
-  incoming_messages = collections.defaultdict(list)
-  potential_mapping = collections.defaultdict(list)
+  inverse_mapping: dict[Clique, list[Clique]] = collections.defaultdict(list)
+  incoming_messages: dict[
+      tuple[Clique, Clique], list[tuple[Clique, Clique]]
+  ] = collections.defaultdict(list)
+  potential_mapping: dict[Clique, list[Factor]] = collections.defaultdict(list)
 
   for cl in cliques:
     potential_mapping[mapping[cl]].append(potentials[cl])
@@ -390,15 +331,15 @@ def message_passing_implicit(
       if msg[0] == msg2[1] and msg[1] != msg2[0]:
         incoming_messages[msg].append(msg2)
 
-  contract = functools.partial(
-      _contract,
+  contract_fn = functools.partial(
+      contract,
       semiring=semiring,
       max_intermediate_gb=max_intermediate_gb,
       exp_matmul=exp_matmul,
       sharded=sharded,
   )
 
-  messages = {}
+  messages: dict[tuple[Clique, Clique], Factor] = {}
   for i, j in message_order:
     shared = domain.project([a for a in i if a in j])
     input_potentials = potential_mapping[i]
@@ -406,13 +347,108 @@ def message_passing_implicit(
     inputs = _merge_subset_factors(input_potentials + input_messages, domain)
 
     for attr in shared.attributes:
-      if not any(attr in input.domain.attributes for input in inputs):
+      if not any(attr in inp.domain.attributes for inp in inputs):
         inputs.append(Factor.zeros(domain.project([attr])))
 
-    messages[(i, j)] = contract(inputs, shared)
+    messages[(i, j)] = contract_fn(inputs, shared)
 
-  if return_messages:
-    return CliqueVector(potentials.domain, [], {}), messages
+  return messages, potential_mapping, maximal_cliques, inverse_mapping
+
+
+@jax.jit(
+    static_argnames=[
+        "jtree",
+        "semiring",
+        "max_intermediate_gb",
+        "exp_matmul",
+        "sharded",
+    ]
+)
+def compute_messages(
+    potentials: CliqueVector,
+    jtree: nx.Graph | None = None,
+    *,
+    constraints: Sequence[Constraint] = (),
+    semiring: Semiring = Semiring.LOG_SUM_EXP,
+    max_intermediate_gb: float | None = 1.0,
+    exp_matmul: bool = False,
+    sharded: bool = False,
+) -> dict[tuple[Clique, Clique], Factor]:
+  """Computes directed junction-tree separator messages via implicit contraction.
+
+  Args:
+      potentials: Potentials of a graphical model.
+      jtree: Pre-computed junction tree (optional).
+      constraints: Structural constraints folded into potentials before
+          inference.
+      semiring: Either ``Semiring.LOG_SUM_EXP`` (default) or ``Semiring.MAX_PLUS``.
+      max_intermediate_gb: Optional GB budget per intermediate tensor.
+      exp_matmul: If True, accelerate contractions via balanced exp matmuls.
+      sharded: If True, shard contractions across all JAX devices.
+  """
+  potentials = fold_constraints(potentials, constraints)
+  if not potentials.cliques:
+    return {}
+  messages, _, _, _ = _implicit_messages(
+      potentials, jtree, semiring, max_intermediate_gb, exp_matmul, sharded
+  )
+  return messages
+
+
+@jax.jit(
+    static_argnames=[
+        "jtree",
+        "semiring",
+        "max_intermediate_gb",
+        "exp_matmul",
+        "sharded",
+    ]
+)
+def message_passing_implicit(
+    potentials: CliqueVector,
+    total: jax.Array | float | None = 1.0,
+    jtree: nx.Graph | None = None,
+    *,
+    constraints: Sequence[Constraint] = (),
+    semiring: Semiring = Semiring.LOG_SUM_EXP,
+    max_intermediate_gb: float | None = 1.0,
+    exp_matmul: bool = False,
+    sharded: bool = False,
+) -> CliqueVector:
+  """Implicit-factor message passing backed by ``mbi.einsum``.
+
+  Keeps potentials in their original factored form and contracts messages
+  via ``mbi.einsum.einsum`` without materializing super-clique tables.
+
+  Args:
+      potentials: Potentials of a graphical model.
+      total: Normalization constant.
+      jtree: Pre-computed junction tree (optional).
+      constraints: Structural constraints folded into potentials before
+          inference.
+      semiring: Either ``Semiring.LOG_SUM_EXP`` (default) or ``Semiring.MAX_PLUS``.
+      max_intermediate_gb: Optional GB budget per intermediate tensor.
+      exp_matmul: If True, accelerate contractions via balanced exp matmuls.
+      sharded: If True, shard contractions across all JAX devices.
+  """
+  input_cliques = potentials.cliques
+  potentials = fold_constraints(potentials, constraints)
+  if not potentials.cliques:
+    return CliqueVector(potentials.domain, [], {})
+
+  domain = potentials.active_domain
+  messages, potential_mapping, maximal_cliques, inverse_mapping = (
+      _implicit_messages(
+          potentials, jtree, semiring, max_intermediate_gb, exp_matmul, sharded
+      )
+  )
+  contract_fn = functools.partial(
+      contract,
+      semiring=semiring,
+      max_intermediate_gb=max_intermediate_gb,
+      exp_matmul=exp_matmul,
+      sharded=sharded,
+  )
 
   beliefs = {}
   for cl in maximal_cliques:
@@ -421,14 +457,13 @@ def message_passing_implicit(
     inputs = _merge_subset_factors(input_potentials + input_messages, domain)
     for cl2 in inverse_mapping[cl]:
       if cl2 in input_cliques:
-        beliefs[cl2] = contract(inputs, domain.project(cl2))
+        beliefs[cl2] = contract_fn(inputs, domain.project(cl2))
 
   beliefs = CliqueVector(potentials.domain, input_cliques, beliefs)
   if total is None and semiring == Semiring.LOG_SUM_EXP:
     unused = potentials.domain.invert(domain.attributes)
     beliefs = beliefs + sum(math.log(potentials.domain[a]) for a in unused)
-  marginals = _finalize_beliefs(beliefs, input_cliques, total, semiring)
-  return (marginals, messages) if return_messages else marginals
+  return _finalize_beliefs(beliefs, input_cliques, total, semiring)
 
 
 # Backward-compatible alias.
@@ -509,8 +544,9 @@ def brute_force_marginals(
           ``-inf``/``0`` factors before inference.
       semiring: Either ``Semiring.LOG_SUM_EXP`` (default) or ``Semiring.MAX_PLUS``.
   """
-  potentials, input_cliques = _fold_constraints(potentials, constraints)
-  if len(potentials.cliques) == 0:
+  input_cliques = potentials.cliques
+  potentials = fold_constraints(potentials, constraints)
+  if not potentials.cliques:
     return CliqueVector(potentials.domain, [], {})
 
   joint = sum(potentials.tables.values(), Factor.zeros(potentials.domain))
@@ -548,7 +584,7 @@ def einsum_marginals(
       potentials.cliques,
       {
           cl: (
-              _contract(inputs, potentials[cl].domain)
+              contract(inputs, potentials[cl].domain)
               .normalize(total, log=True)
               .exp()
           )
@@ -580,7 +616,7 @@ def variable_elimination(
       The marginal defined over the domain of the input clique, where
       each entry is non-negative and sums to the input total.
   """
-  potentials, _ = _fold_constraints(potentials, constraints)
+  potentials = fold_constraints(potentials, constraints)
   clique = tuple(clique)
   evidence_dict = evidence if evidence is not None else {}
   if set(clique) & set(evidence_dict.keys()):
@@ -684,7 +720,7 @@ def bulk_variable_elimination(
     query, result = future.result()
     results[query] = result
 
-  out_domain = _fold_constraints(potentials, constraints)[0].domain
+  out_domain = fold_constraints(potentials, constraints).domain
   return CliqueVector(out_domain, marginal_queries, results)
 
 
@@ -712,7 +748,7 @@ def calculate_many_marginals(
   Returns:
       A CliqueVector, where each defined over the list of input marginal_queries.
   """
-  potentials, _ = _fold_constraints(potentials, constraints)
+  potentials = fold_constraints(potentials, constraints)
 
   domain = potentials.domain
   jtree = junction_tree.make_junction_tree(

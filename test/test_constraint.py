@@ -9,6 +9,7 @@ import unittest
 import jax.numpy as jnp
 import numpy as np
 from mbi import CliqueVector, Constraint, Domain, Factor, LinearMeasurement, relax_constraints
+from mbi.constraint import fold_constraints
 from mbi.extensions.message_passing import coarsen
 from mbi.extensions.message_passing import implicit as ext_implicit
 from mbi.extensions.message_passing import project_to_coarse
@@ -757,6 +758,33 @@ class TestRelaxConstraints(unittest.TestCase):
     np.testing.assert_array_equal(
         np.isneginf(relaxed_c.potential.values), expected_invalid
     )
+
+
+class TestFoldConstraints(unittest.TestCase):
+
+  def test_empty_constraints_returns_input(self):
+    dom = Domain(('a', 'b'), (2, 3))
+    pots = CliqueVector.random(dom, [('a', 'b')])
+    self.assertIs(fold_constraints(pots, ()), pots)
+
+  def test_folds_into_existing_and_new_cliques(self):
+    dom = Domain(('a', 'b', 'c'), (2, 3, 2))
+    pots = CliqueVector.random(dom, [('a', 'b')])
+    orig_ab = np.asarray(pots[('a', 'b')].values).copy()
+    c_existing = Constraint(dom.project(['a', 'b']), invalid=np.array([[0, 1]]))
+    c_new = Constraint(dom.project(['b', 'c']), invalid=np.array([[2, 0]]))
+
+    folded = fold_constraints(pots, [c_existing, c_new])
+    self.assertEqual(folded.cliques, (('a', 'b'), ('b', 'c')))
+    self.assertEqual(pots.cliques, (('a', 'b'),))
+    np.testing.assert_array_equal(pots[('a', 'b')].values, orig_ab)
+
+    ab_vals = np.asarray(folded[('a', 'b')].values)
+    self.assertTrue(np.isneginf(ab_vals[0, 1]))
+    np.testing.assert_allclose(ab_vals[1, 2], orig_ab[1, 2])
+    bc_vals = np.asarray(folded[('b', 'c')].values)
+    self.assertTrue(np.isneginf(bc_vals[2, 0]))
+    self.assertEqual(bc_vals[0, 0], 0.0)
 
 
 if __name__ == '__main__':
