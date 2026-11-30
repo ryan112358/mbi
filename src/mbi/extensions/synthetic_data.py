@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import collections
 from collections.abc import Sequence
 import concurrent.futures
 import dataclasses
@@ -18,9 +17,9 @@ import numpy as np
 
 from .. import junction_tree, marginal_oracles
 from .._future import RobustFuture
-from ..clique_utils import Clique, clique_mapping
+from ..clique_utils import Clique
 from ..clique_vector import CliqueVector
-from ..constraint import Constraint
+from ..constraint import Constraint, fold_constraints
 from ..dataset import Dataset
 from ..domain import Attribute, Domain
 from ..factor import Factor
@@ -73,54 +72,31 @@ def precompile(
   plan = _build_plan(domain, cliques)
 
   def _compile_all():
-    # --- Compile message_passing_implicit (abstract, no execution) ---
+    # --- Compile factored_beliefs (abstract, no execution) ---
     abstract_potentials = CliqueVector.abstract(domain, cliques)
-    mp_compiled = marginal_oracles.message_passing_implicit.lower(
+    mp_lowered = marginal_oracles.factored_beliefs.lower(
         abstract_potentials,
-        1.0,
         jtree=plan.jtree,
-        return_messages=True,
         max_intermediate_gb=max_intermediate_gb,
         exp_matmul=exp_matmul,
         sharded=sharded,
-    ).compile()
-
-    # --- Build abstract inputs for each column from structure alone ---
-    # Potentials grouped by maximal clique.
-    mapping = clique_mapping(
-        plan.maximal_cliques,
-        cliques,
-        domain=domain,
     )
-    pot_map: dict[tuple, list[Factor]] = collections.defaultdict(list)
-    for cl in cliques:
-      pot_map[mapping[cl]].append(Factor.abstract(domain.project(cl)))
+    mp_compiled = mp_lowered.compile()
 
-    # Messages grouped by destination clique (shapes from separators).
-    # Propagate separator shardings produced by sharded message passing onto
-    # the abstract message factors so `_generate_column.lower` sees the exact
-    # `NamedSharding` that `synthetic_data` will pass at runtime.
-    message_order = junction_tree.message_passing_order(plan.jtree)
-    msg_map: dict[tuple, list[Factor]] = collections.defaultdict(list)
-    _, msg_shardings = mp_compiled.output_shardings
-    for i, j in message_order:
-      sep = domain.project([a for a in i if a in j])
-      sharding = msg_shardings[(i, j)].values
+    # Propagate output shardings onto abstract belief factors so
+    # `_generate_column.lower` sees the exact `NamedSharding` passed at runtime.
+    def _attach_sharding(info, sharding):
       if not isinstance(sharding, jax.sharding.NamedSharding):
         sharding = None
-      msg_map[j].append(Factor.abstract(sep, sharding=sharding))
+      return jax.ShapeDtypeStruct(info.shape, info.dtype, sharding=sharding)
+
+    abstract_beliefs = jax.tree.map(
+        _attach_sharding, mp_lowered.out_info, mp_compiled.output_shardings
+    )
 
     # --- Compile each column's _generate_column ---
     for cp in plan.columns.values():
-      # Same logic as _gather_inputs but using abstract Factors.
-      inputs = list(pot_map[cp.maximal_clique]) + list(
-          msg_map[cp.maximal_clique]
-      )
-      query_domain = domain.project(cp.query)
-      for attr in query_domain.attributes:
-        if not any(attr in inp.domain.attributes for inp in inputs):
-          inputs.append(Factor.abstract(domain.project([attr])))
-
+      inputs = _gather_inputs(cp, domain, abstract_beliefs, abstract=True)
       # int32 matches _generate_column's ravel dtype (see parent_arrays below).
       abstract_parents = tuple(
           jax.ShapeDtypeStruct((rows,), jnp.int32) for _ in cp.parents
@@ -179,9 +155,7 @@ def synthetic_data(
   # puts zero mass on forbidden cells.  Without this, generated records can
   # violate the constraints the model was fit under.
   if model.constraints:
-    potentials, _ = marginal_oracles._fold_constraints(
-        potentials, model.constraints
-    )
+    potentials = fold_constraints(potentials, model.constraints)
     # Constraint factors are weak-typed (built from Python -inf scalars),
     # but precompile()'s abstract factors are not.  Strip weak types so the
     # _generate_column JIT signatures match and the warmed cache is reused.
@@ -190,20 +164,12 @@ def synthetic_data(
 
   # Clique ordering in potentials must match the cliques passed to
   # precompile() for the JIT cache to hit (cliques are pytree metadata).
-  _, messages = marginal_oracles.message_passing_implicit(
+  belief_factors = marginal_oracles.factored_beliefs(
       potentials,
-      1.0,
       jtree=plan.jtree,
-      return_messages=True,
       max_intermediate_gb=max_intermediate_gb,
       exp_matmul=exp_matmul,
       sharded=sharded,
-  )
-  pot_map, msg_map = _build_lookups(
-      plan,
-      potentials,
-      messages,
-      domain,
   )
 
   rng = jax.random.PRNGKey(seed)
@@ -213,7 +179,7 @@ def synthetic_data(
     rng, col_rng = jax.random.split(rng)
     cp = plan.columns[col]
 
-    inputs = _gather_inputs(cp, domain, pot_map, msg_map)
+    inputs = _gather_inputs(cp, domain, belief_factors)
     # Parents are only fed to _ravel_multi_index (int32); pinning int32 here
     # keeps the JIT signature stable and avoids per-column recompiles.
     parent_arrays = tuple(
@@ -279,7 +245,7 @@ class _GenerationPlan:
 def _plan_cliques(cliques, constraints, domain):
   """Model cliques plus any constraint cliques not already present.
 
-  Mirrors the clique construction in ``marginal_oracles._fold_constraints``
+  Mirrors the clique construction in ``constraint.fold_constraints``
   (which ``synthetic_data`` uses) so that ``precompile`` and ``synthetic_data``
   build the same junction tree and JIT signature.
   """
@@ -335,31 +301,14 @@ def _build_plan(domain, cliques):
   )
 
 
-def _build_lookups(plan, potentials, messages, domain):
-  """Group potentials and messages by maximal clique."""
-  mapping = clique_mapping(
-      plan.maximal_cliques,
-      potentials.cliques,
-      domain=domain,
-  )
-  pot_map: dict[tuple, list[Factor]] = collections.defaultdict(list)
-  for cl in potentials.cliques:
-    pot_map[mapping[cl]].append(potentials[cl])
-
-  msg_map: dict[tuple, list[Factor]] = collections.defaultdict(list)
-  for (i, j), msg in messages.items():
-    msg_map[j].append(msg)
-
-  return pot_map, msg_map
-
-
-def _gather_inputs(cp, domain, pot_map, msg_map):
+def _gather_inputs(cp, domain, belief_factors, *, abstract=False):
   """Collect Factor inputs for a column's marginal computation."""
-  inputs = list(pot_map[cp.maximal_clique]) + list(msg_map[cp.maximal_clique])
+  inputs = list(belief_factors.get(cp.maximal_clique, ()))
   query_domain = domain.project(cp.query)
+  zero_fn = Factor.abstract if abstract else Factor.zeros
   for attr in query_domain.attributes:
     if not any(attr in inp.domain.attributes for inp in inputs):
-      inputs.append(Factor.zeros(domain.project([attr])))
+      inputs.append(zero_fn(domain.project([attr])))
   return inputs
 
 
@@ -402,7 +351,7 @@ def _generate_column(
       and query_domain.size() <= _ROUND_CHUNK_CELLS
   )
   if use_dense:
-    marg = marginal_oracles._contract(
+    marg = marginal_oracles.contract(
         inputs,
         query_domain,
         max_intermediate_gb=max_intermediate_gb,
@@ -485,7 +434,7 @@ def _realized_marginals(
     sliced = [Factor.zeros(batch_dom)] + [
         _slice_factor(f, batch_p, chunk) for f in inputs
     ]
-    marg = marginal_oracles._contract(
+    marg = marginal_oracles.contract(
         sliced,
         batch_dom,
         max_intermediate_gb=max_intermediate_gb,
